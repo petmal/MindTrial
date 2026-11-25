@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"time"
@@ -37,7 +38,9 @@ const (
 	versionCommandName         = "version"
 	unsetFlagValue             = "\x00"
 	exitCodeBadCommand         = 2
+	exitCodeInterrupt          = 130
 	exitCodeFinishedWithErrors = 3
+	exitCodeFailure            = 1
 	defaultConfigFile          = "config.yaml"
 	defaultStatsGroupBy        = "provider,run"
 	defaultStatsFormat         = "text"
@@ -179,42 +182,94 @@ func formatCommandHelp(out io.Writer, name string, usage string) {
 
 func main() {
 	flag.Parse()
+	exitCode := dispatchCommand(context.Background())
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
+
+func runWithInterruptHandling(parent context.Context, command func(context.Context) int) int {
+	ctx, cancel := context.WithCancel(parent)
+	interrupts := make(chan os.Signal, 2)
+	signal.Notify(interrupts, os.Interrupt)
+	commandDone := make(chan struct{}) // let's the go routine return gracefully on command completion
+
+	go func() {
+		select {
+		case <-interrupts:
+			fmt.Fprintln(os.Stderr, "\nInterrupt received; shutting down gracefully...")
+			cancel()
+		case <-commandDone:
+			return
+		}
+
+		select {
+		case <-interrupts:
+			fmt.Fprintln(os.Stderr, "\nSecond interrupt received; forcing exit.")
+			os.Exit(exitCodeInterrupt)
+		case <-commandDone:
+		}
+	}()
+
+	exitCode := command(ctx)
+	close(commandDone)
+	signal.Stop(interrupts)
+	cancel()
+	return exitCode
+}
+
+func dispatchCommand(ctx context.Context) int {
 	for _, arg := range flag.Args() {
 		switch arg {
 		case helpCommandName:
 			printHelp(os.Stdout)
-			return
+			return 0
 		case versionCommandName:
 			printVersion(os.Stdout)
-			return
+			return 0
 		case runCommandName:
-			if ok, err := run(context.Background()); err != nil {
-				stderr.Fatal().Err(err).Send()
-			} else if !ok {
-				os.Exit(exitCodeFinishedWithErrors)
-			}
-			return
+			return runWithInterruptHandling(ctx, func(runCtx context.Context) int {
+				if ok, canceled, err := run(runCtx); err != nil {
+					stderr.Error().Err(err).Send()
+					return exitCodeFailure
+				} else if !ok {
+					return exitCodeFinishedWithErrors
+				} else if canceled {
+					return exitCodeInterrupt
+				}
+				return 0
+			})
 		case mergeResultsCommandName:
-			if ok, err := mergeResults(context.Background()); err != nil {
-				stderr.Fatal().Err(err).Send()
+			if ok, err := mergeResults(ctx); err != nil {
+				stderr.Error().Err(err).Send()
+				return exitCodeFailure
 			} else if !ok {
-				os.Exit(exitCodeFinishedWithErrors)
+				return exitCodeFinishedWithErrors
 			}
-			return
+			return 0
 		case statsCommandName:
-			if ok, err := runStats(context.Background()); err != nil {
-				stderr.Fatal().Err(err).Send()
+			if ok, err := runStats(ctx); err != nil {
+				stderr.Error().Err(err).Send()
+				return exitCodeFailure
 			} else if !ok {
-				os.Exit(exitCodeFinishedWithErrors)
+				return exitCodeFinishedWithErrors
 			}
-			return
+			return 0
 		}
 	}
 	printHelp(nil) // os.Stderr
-	os.Exit(exitCodeBadCommand)
+	return exitCodeBadCommand
 }
 
-func run(ctx context.Context) (ok bool, err error) {
+func run(ctx context.Context) (ok bool, canceled bool, err error) {
+	defer func() {
+		if isRunCancellation(ctx, err) {
+			ok = true
+			canceled = true
+			err = nil
+		}
+	}()
+
 	if err = validateFlags(runCommandName,
 		"config", "tasks", "output-dir", "output-basename",
 		"html", "csv", "json", "log", "verbose", "debug", "interactive", "evaluation-seed",
@@ -248,10 +303,10 @@ func run(ctx context.Context) (ok bool, err error) {
 	// Interactive configuration if enabled.
 	if isEnabled(interactive) {
 		if userAction, err := tui.DisplayRunConfigurationPicker(cfg.Config.Providers); err != nil { // blocking call
-			return ok, err
+			return ok, canceled, err
 		} else if userAction == tui.Exit { //nolint:gocritic
 			fmt.Println(msgInteractiveExited)
-			return true, nil
+			return true, false, nil
 		} else if userAction == tui.Quit {
 			fmt.Println("No changes applied: provider configuration selection was cancelled.")
 		} else {
@@ -259,10 +314,10 @@ func run(ctx context.Context) (ok bool, err error) {
 		}
 
 		if userAction, err := tui.DisplayTaskPicker(&tasks.TaskConfig); err != nil { // blocking call
-			return ok, err
+			return ok, canceled, err
 		} else if userAction == tui.Exit { //nolint:gocritic
 			fmt.Println(msgInteractiveExited)
-			return true, nil
+			return true, false, nil
 		} else if userAction == tui.Quit {
 			fmt.Println("No changes applied: task selection was cancelled.")
 		} else {
@@ -274,14 +329,14 @@ func run(ctx context.Context) (ok bool, err error) {
 	targetProviders := cfg.Config.GetProvidersWithEnabledRuns()
 	if len(targetProviders) < 1 {
 		fmt.Println("Nothing to run: all providers are disabled or have no enabled run configurations.")
-		return true, nil
+		return true, false, nil
 	}
 
 	// Filter out disabled tasks.
 	targetTasks := tasks.TaskConfig.GetEnabledTasks()
 	if len(targetTasks) < 1 {
 		fmt.Println("Nothing to run: all tasks are disabled.")
-		return true, nil
+		return true, false, nil
 	}
 
 	// Set the base path for each task context file to the location of the task definition file.
@@ -303,7 +358,7 @@ func run(ctx context.Context) (ok bool, err error) {
 			fileName = fmt.Sprintf("%s.%s", fileName, formatter.FileExt())
 			if fp, outputPath, err := createOutputFile(config.MakeAbs(
 				getFlagValueIfSet(outputFileDir, config.MakeAbs(configDir, cfg.Config.OutputDir)), fileName), timeRef, false); err != nil {
-				return ok, err
+				return ok, canceled, err
 			} else if fp != nil {
 				defer fp.Close()
 				fmt.Printf("Results in %s format will be saved to: %s\n", strings.ToUpper(formatter.FileExt()), outputPath)
@@ -327,7 +382,7 @@ func run(ctx context.Context) (ok bool, err error) {
 	)}
 	logFile := os.Stdout
 	if fp, logPath, err := createOutputFile(getFlagValueIfSet(logFilePath, config.MakeAbs(configDir, cfg.Config.LogFile)), timeRef, true); err != nil {
-		return ok, err
+		return ok, canceled, err
 	} else if fp != nil {
 		fmt.Printf("Log messages will be saved to: %s\n", logPath)
 		defer fp.Close()
@@ -354,33 +409,73 @@ func run(ctx context.Context) (ok bool, err error) {
 	if err != nil {
 		return
 	}
-	defer exec.Close(ctx)
+	defer exec.Close(context.WithoutCancel(ctx))
 
 	var runResult runners.ResultSet
 	if isEnabled(interactive) {
 		var userAction tui.UserInputEvent
 		if userAction, runResult, err = tui.NewTaskMonitor(exec, consoleBuffer.(*tui.ConsoleBuffer)).Run(ctx, targetTasks); err != nil { // blocking call
-			return ok, err
+			if !isRunCancellation(ctx, err) {
+				return ok, canceled, err
+			}
 		} else if userAction == tui.Exit {
 			fmt.Println(msgInteractiveExited)
-			return true, nil
+			canceled = true
 		} else if userAction == tui.Quit {
 			fmt.Println("Interactive UI closed: tasks will continue running in the background.")
 		}
 	} else {
 		if runResult, err = exec.Run(ctx, targetTasks); err != nil { // blocking call
-			return
+			if !isRunCancellation(ctx, err) {
+				return
+			}
 		}
+	}
+
+	// Any execution error remaining here has been classified as cancellation.
+	// Consume it before finalizing results so output failures determine ok.
+	if err != nil {
+		canceled = true
+		err = nil
 	}
 
 	// If this was an async run that is still in progress, the call will block until it is finished.
 	results := runResult.GetResults()
+	canceled = canceled || ctx.Err() != nil
 
 	// Print and save the results.
-	ok = !logResults(results, logFile)
-	ok = ok && !saveResults(results, outputWriters)
+	logFailed := logResults(results, logFile)
+	saveFailed := saveResults(results, outputWriters)
+	ok = !logFailed && !saveFailed
+	if canceled {
+		if saveFailed {
+			fmt.Printf("Run canceled; failed to save the %d completed result(s).\n", countResults(results))
+		} else {
+			fmt.Printf("Run canceled; saved %d completed result(s).\n", countResults(results))
+		}
+	}
 
 	return
+}
+
+func countResults(results runners.Results) (count int) {
+	for _, providerResults := range results {
+		count += len(providerResults)
+	}
+	return
+}
+
+func isRunCancellation(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if tui.IsProgramInterrupted(err) {
+		return true
+	}
+	if ctx.Err() == nil {
+		return false
+	}
+	return errors.Is(err, ctx.Err()) || errors.Is(err, context.Cause(ctx))
 }
 
 func enabledFormatters() (enabled []formatters.Formatter) {

@@ -183,7 +183,7 @@ func (o *GoogleAI) Run(ctx context.Context, logger logging.Logger, cfg config.Ru
 	if errors.Is(err, ErrFeatureNotSupported) {
 		return result, err
 	} else if err != nil {
-		return result, fmt.Errorf("%w: %v", ErrCreatePromptRequest, err)
+		return result, fmt.Errorf("%w: %w", ErrCreatePromptRequest, err)
 	}
 	request.Input = genai.Ptr(interactions.NewInteractionsInput(promptContent))
 
@@ -282,7 +282,7 @@ func (o *GoogleAI) Run(ctx context.Context, logger logging.Logger, cfg config.Ru
 				}
 				data, err := taskFilesToDataMap(ctx, task.Files)
 				if err != nil {
-					return result, fmt.Errorf("%w: %v", ErrToolSetup, err)
+					return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
 				}
 				response := map[string]interface{}{}
 				// Model should not call tools that already reached max calls limit, but in case it does,

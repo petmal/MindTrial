@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/term"
 )
 
@@ -44,4 +45,9 @@ const (
 // IsTerminal reports whether the current output is connected to a terminal.
 func IsTerminal() bool {
 	return term.IsTerminal(os.Stdout.Fd())
+}
+
+// IsProgramInterrupted reports whether err was caused by Bubble Tea receiving an interrupt.
+func IsProgramInterrupted(err error) bool {
+	return errors.Is(err, tea.ErrInterrupted)
 }

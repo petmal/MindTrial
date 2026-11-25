@@ -633,11 +633,11 @@ func downloadFile(ctx context.Context, url *url.URL) ([]byte, error) {
 
 	req, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, url.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to create request: %v", ErrDownloadFile, err)
+		return nil, fmt.Errorf("%w: failed to create request: %w", ErrDownloadFile, err)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: network request failed for '%s': %v", ErrDownloadFile, url.String(), err)
+		return nil, fmt.Errorf("%w: network request failed for '%s': %w", ErrDownloadFile, url.String(), err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -645,7 +645,7 @@ func downloadFile(ctx context.Context, url *url.URL) ([]byte, error) {
 	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to read file data: %v", ErrDownloadFile, err)
+		return nil, fmt.Errorf("%w: failed to read file data: %w", ErrDownloadFile, err)
 	}
 	return data, nil
 }

@@ -87,7 +87,7 @@ func (o *Deepseek) Run(ctx context.Context, logger logging.Logger, cfg config.Ru
 		if errors.Is(err, ErrFeatureNotSupported) {
 			return result, err
 		} else if err != nil {
-			return result, fmt.Errorf("%w: %v", ErrCreatePromptRequest, err)
+			return result, fmt.Errorf("%w: %w", ErrCreatePromptRequest, err)
 		}
 		messages = append(messages, deepseek.ChatCompletionMessageWithImage{
 			Role:    deepseek.ChatMessageRoleUser,
@@ -207,7 +207,7 @@ func (o *Deepseek) Run(ctx context.Context, logger logging.Logger, cfg config.Ru
 				for _, toolCall := range candidate.Message.ToolCalls {
 					data, err := taskFilesToDataMap(ctx, task.Files)
 					if err != nil {
-						return result, fmt.Errorf("%w: %v", ErrToolSetup, err)
+						return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
 					}
 					toolResult, err := executor.ExecuteTool(ctx, logger, toolCall.Function.Name, json.RawMessage(toolCall.Function.Arguments), data, &tools.ToolCallContext{CallID: toolCall.ID, ConversationTurn: turn})
 					if runtimeErr := taskRuntimeToolError(err); runtimeErr != nil {

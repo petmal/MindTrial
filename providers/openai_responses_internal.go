@@ -273,7 +273,7 @@ func (o *openAIResponsesProvider) Run(ctx context.Context, logger logging.Logger
 	if errors.Is(err, ErrFeatureNotSupported) {
 		return result, err
 	} else if err != nil {
-		return result, fmt.Errorf("%w: %v", ErrCreatePromptRequest, err)
+		return result, fmt.Errorf("%w: %w", ErrCreatePromptRequest, err)
 	}
 	request.Input.OfInputItemList = append(request.Input.OfInputItemList, promptItems...)
 
@@ -367,7 +367,7 @@ func (o *openAIResponsesProvider) Run(ctx context.Context, logger logging.Logger
 					fc := outputItem.AsFunctionCall()
 					data, err := taskFilesToDataMap(ctx, task.Files)
 					if err != nil {
-						return result, fmt.Errorf("%w: %v", ErrToolSetup, err)
+						return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
 					}
 					toolResult, err := executor.ExecuteTool(ctx, logger, fc.Name, json.RawMessage(fc.Arguments), data, &tools.ToolCallContext{CallID: fc.CallID, ConversationTurn: turn})
 					if runtimeErr := taskRuntimeToolError(err); runtimeErr != nil {

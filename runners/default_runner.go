@@ -99,7 +99,9 @@ func (r *asyncResultSet) MessageEvents() <-chan string {
 }
 
 func (r *asyncResultSet) Cancel() {
-	r.cancel()
+	if r != nil && r.cancel != nil {
+		r.cancel()
+	}
 }
 
 func (r *asyncResultSet) emitProgressEvent() {
@@ -345,56 +347,61 @@ func validateBindMountSources(consumer string, mounts []config.BindMountConfig) 
 	return errs
 }
 
-func (r *defaultRunner) Start(ctx context.Context, tasks []config.Task) (AsyncResultSet, error) {
+func (r *defaultRunner) Start(ctx context.Context, tasks []config.Task) (result AsyncResultSet, err error) {
+	var wg sync.WaitGroup
+	asyncResult := &asyncResultSet{
+		resultSet: &resultSet{
+			results: make(Results),
+		},
+		done: &wg,
+	}
+	result = asyncResult
+
 	if err := r.assertCanRun(ctx, tasks); err != nil {
-		return nil, err
+		return result, err
 	}
 	evaluationSeed, err := r.resolveEvaluationSeed()
 	if err != nil {
-		return nil, err
+		return result, err
 	}
 
 	progress := make(chan float32, asyncEventBufferSize)
 	messages := make(chan string, asyncEventBufferSize)
-	var wg sync.WaitGroup
 	wg.Add(1)
 	runCtx, cancel := context.WithCancel(ctx)
 
-	result := &asyncResultSet{
-		resultSet: &resultSet{
-			results: make(Results),
-		},
-		totalTaskCount: len(tasks) * r.totalTargetCount,
-		progressEvents: progress,
-		messageEvents:  messages,
-		cancel:         cancel,
-		done:           &wg,
-	}
+	asyncResult.totalTaskCount = len(tasks) * r.totalTargetCount
+	asyncResult.progressEvents = progress
+	asyncResult.messageEvents = messages
+	asyncResult.cancel = cancel
+	asyncResult.done = &wg
 
 	go func() {
 		defer wg.Done()
+		defer cancel()
 		defer close(progress)
 		defer close(messages)
-		err = r.run(runCtx, tasks, result, evaluationSeed)
+		_ = r.run(runCtx, tasks, asyncResult, evaluationSeed)
 	}()
 
-	return result, err
+	return
 }
 
-func (r *defaultRunner) Run(ctx context.Context, tasks []config.Task) (ResultSet, error) {
+func (r *defaultRunner) Run(ctx context.Context, tasks []config.Task) (result ResultSet, err error) {
+	syncResult := &resultSet{
+		results: make(Results),
+	}
+	result = syncResult
+
 	if err := r.assertCanRun(ctx, tasks); err != nil {
-		return nil, err
+		return result, err
 	}
 	evaluationSeed, err := r.resolveEvaluationSeed()
 	if err != nil {
-		return nil, err
+		return result, err
 	}
 
-	result := &resultSet{
-		results: make(Results),
-	}
-
-	return result, r.run(ctx, tasks, result, evaluationSeed)
+	return result, r.run(ctx, tasks, syncResult, evaluationSeed)
 }
 
 // resolveEvaluationSeed returns the seed shared by all task attempts of one evaluation.
@@ -409,7 +416,7 @@ func (r *defaultRunner) resolveEvaluationSeed() (string, error) {
 	return hex.EncodeToString(value[:]), nil
 }
 
-func (r *defaultRunner) run(ctx context.Context, tasks []config.Task, rs resultCollector, evaluationSeed string) (err error) {
+func (r *defaultRunner) run(ctx context.Context, tasks []config.Task, rs resultCollector, evaluationSeed string) error {
 	logger := NewEmittingLogger(r.logger, rs)
 	logger.Message(ctx, logging.LevelInfo, "starting %d task%s on %d provider%s...", pluralize(countable(len(tasks)), countable(len(r.targets)))...)
 	logger.Message(ctx, logging.LevelInfo, "evaluation seed: %s", evaluationSeed)
@@ -423,8 +430,12 @@ func (r *defaultRunner) run(ctx context.Context, tasks []config.Task, rs resultC
 		}(provider, providerConfig)
 	}
 	wg.Wait()
+	if cause := context.Cause(ctx); cause != nil {
+		logger.Message(ctx, logging.LevelInfo, "task execution was canceled after %s: %v", time.Since(start), cause)
+		return cause
+	}
 	logger.Message(ctx, logging.LevelInfo, "all tasks in all configurations have finished on all providers in %s.", time.Since(start))
-	return
+	return nil
 }
 
 func (r *defaultRunner) runTasks(ctx context.Context, logger logging.Logger, provider providers.Provider, providerConfig config.ProviderConfig, tasks []config.Task, rs resultCollector, evaluationSeed string) {
@@ -441,6 +452,10 @@ func (r *defaultRunner) runTasks(ctx context.Context, logger logging.Logger, pro
 	}
 
 	executeRun := func(run config.RunConfig) {
+		if ctx.Err() != nil {
+			return
+		}
+
 		if run.MaxRequestsPerMinute > 0 {
 			logger.Message(ctx, logging.LevelInfo, "%s: %s: request rate limited to %d requests/min.", provider.Name(), run.Name, run.MaxRequestsPerMinute)
 		}
@@ -455,6 +470,10 @@ func (r *defaultRunner) runTasks(ctx context.Context, logger logging.Logger, pro
 		executor := execution.NewExecutor(provider, run, sharedLimiter)
 
 		for _, task := range tasks {
+			if ctx.Err() != nil {
+				return
+			}
+
 			runResult := RunResult{TraceID: ulid.Make().String()}
 
 			// Create prefixed logger for this specific task.
@@ -462,7 +481,10 @@ func (r *defaultRunner) runTasks(ctx context.Context, logger logging.Logger, pro
 
 			taskLogger.Message(ctx, logging.LevelInfo, "starting task...")
 			runStart := time.Now()
-			r.runTask(ctx, taskLogger, executor, task, evaluationSeed, skipTasksWithSchemaResultFormat, skipTasksWithNativeFiles, &runResult)
+			if r.runTask(ctx, taskLogger, executor, task, evaluationSeed, skipTasksWithSchemaResultFormat, skipTasksWithNativeFiles, &runResult) {
+				taskLogger.Message(ctx, logging.LevelInfo, "task execution was canceled after %s: %v", time.Since(runStart), context.Cause(ctx))
+				return
+			}
 			taskLogger.Message(ctx, logging.LevelInfo, "task has finished in %s.", time.Since(runStart))
 			rs.appendResult(runResult)
 			rs.emitProgressEvent()
@@ -481,14 +503,21 @@ func (r *defaultRunner) runTasks(ctx context.Context, logger logging.Logger, pro
 		wg.Wait()
 	} else {
 		for _, run := range runs {
+			if ctx.Err() != nil {
+				break
+			}
 			executeRun(run)
 		}
 	}
 
+	if cause := context.Cause(ctx); cause != nil {
+		logger.Message(ctx, logging.LevelInfo, "%s: task execution was canceled after %s: %v", provider.Name(), time.Since(providerStart), cause)
+		return
+	}
 	logger.Message(ctx, logging.LevelInfo, "%s: all tasks in all configurations have finished on this provider in %s.", provider.Name(), time.Since(providerStart))
 }
 
-func (r *defaultRunner) runTask(ctx context.Context, logger logging.Logger, executor *execution.Executor, task config.Task, evaluationSeed string, skipTasksWithSchemaResultFormat bool, skipTasksWithNativeFiles bool, runResult *RunResult) {
+func (r *defaultRunner) runTask(ctx context.Context, logger logging.Logger, executor *execution.Executor, task config.Task, evaluationSeed string, skipTasksWithSchemaResultFormat bool, skipTasksWithNativeFiles bool, runResult *RunResult) (interrupted bool) {
 	runResult.Task = task.Name
 	runResult.Provider = executor.Provider.Name()
 	runResult.Run = executor.RunConfig.Name
@@ -533,6 +562,10 @@ func (r *defaultRunner) runTask(ctx context.Context, logger logging.Logger, exec
 	// Create validator selected for this task.
 	validator, err := r.validatorFactory.GetValidator(ctx, resolvedValidationRules)
 	if err != nil {
+		if isContextCancellation(ctx, err) {
+			return true
+		}
+
 		runResult.Kind = Error
 		runResult.Got = err.Error()
 		runResult.Details.Error = ErrorDetails{
@@ -599,6 +632,10 @@ func (r *defaultRunner) runTask(ctx context.Context, logger logging.Logger, exec
 	}
 	logger.Message(ctx, logging.LevelTrace, "prompts:\n%s", logging.FormatLogText(result.GetPrompts()))
 	if err != nil { //nolint:gocritic
+		if isContextCancellation(ctx, err) {
+			return true
+		}
+
 		runResult.Kind = Error
 		runResult.Got = err.Error()
 
@@ -648,6 +685,10 @@ func (r *defaultRunner) runTask(ctx context.Context, logger logging.Logger, exec
 			validationResult, err = validator.IsCorrect(ctx, logger, resolvedValidationRules, task.ExpectedResult, result, task.Prompt, task.ResponseResultFormat)
 		}
 		if err != nil { //nolint:gocritic
+			if isContextCancellation(ctx, err) {
+				return true
+			}
+
 			runResult.Kind = Error
 			runResult.Got = result.GetFinalAnswerContent()
 
@@ -710,6 +751,14 @@ func (r *defaultRunner) runTask(ctx context.Context, logger logging.Logger, exec
 		}
 	}
 	runResult.Duration = result.GetDuration()
+	return
+}
+
+func isContextCancellation(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() == nil {
+		return false
+	}
+	return errors.Is(err, ctx.Err()) || errors.Is(err, context.Cause(ctx))
 }
 
 func (r *defaultRunner) taskServiceNames(task config.Task) []string {

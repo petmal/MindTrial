@@ -144,6 +144,16 @@ func TestTaskFilesToDataMap_AccessFiltering(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to read content")
 	})
+	t.Run("remote read cancellation preserved", func(t *testing.T) {
+		f := mockTaskFileWithAccess(t, "remote", "https://example.test/input.txt", "text/plain", []config.FileAccess{config.FileAccessLocal})
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := taskFilesToDataMap(canceledCtx, []config.TaskFile{f})
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
 	t.Run("native only not read even with missing file", func(t *testing.T) {
 		f := mockTaskFileWithAccess(t, "native-missing", "/nonexistent/native-missing.txt", "text/plain", []config.FileAccess{config.FileAccessNative})
 		m, err := taskFilesToDataMap(ctx, []config.TaskFile{f})

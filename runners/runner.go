@@ -51,10 +51,14 @@ type ResultKind int
 // Runner executes tasks on configured AI providers.
 type Runner interface {
 	// Run executes all given tasks against all run configurations and returns when done.
+	// It returns an initialized, empty result set when it fails before execution starts.
+	// If execution is canceled, the result set contains completed tasks and the
+	// returned error contains the context cancellation cause.
 	Run(ctx context.Context, tasks []config.Task) (ResultSet, error)
 	// Start executes all given tasks against all run configurations asynchronously.
 	// It returns immediately and the execution continues in the background,
 	// offering progress updates and messages through the returned result set.
+	// It returns an initialized, empty result set when it fails before execution starts.
 	Start(ctx context.Context, tasks []config.Task) (AsyncResultSet, error)
 	// Close releases resources when the runner is no longer needed.
 	Close(ctx context.Context)
@@ -63,6 +67,7 @@ type Runner interface {
 // ResultSet represents the outcome of executing a set of tasks.
 type ResultSet interface {
 	// GetResults returns the task results for each provider.
+	// A non-initialized result set returns empty results.
 	GetResults() Results
 }
 
@@ -71,7 +76,9 @@ type ResultSet interface {
 // as well as the ability to cancel the ongoing run.
 type AsyncResultSet interface {
 	// GetResults returns the task results for each provider.
-	// The call will block until the run is finished.
+	// A non-initialized result set returns empty results.
+	// The call will block until the run is finished, including cancellation cleanup.
+	// A canceled run includes only tasks that produced a final result.
 	GetResults() Results
 	// ProgressEvents returns a channel that emits run progress as a value between 0 and 1.
 	// The channel will be closed when the run is finished.
@@ -79,7 +86,7 @@ type AsyncResultSet interface {
 	// MessageEvents returns a channel that emits run log messages.
 	// The channel will be closed when the run is finished.
 	MessageEvents() <-chan string
-	// Cancel stops the ongoing run execution.
+	// Cancel requests that no new tasks start and in-flight tasks stop.
 	Cancel()
 }
 

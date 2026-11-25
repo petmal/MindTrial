@@ -1072,7 +1072,8 @@ func TestDockerToolExecutorExecuteTool_Timeout(t *testing.T) {
 	_, err := executor.ExecuteTool(ctx, logger, tool.name, json.RawMessage(`{"input":"payload"}`), nil, nil)
 	require.Error(t, err)
 	expected := "tool \"timeout\" encountered an error: tool execution timeout: execution timed out after 50ms"
-	assert.Equal(t, expected, err.Error())
+	assert.Contains(t, err.Error(), expected)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	call := onlyCall(t, executor, tool.name)
 	assert.Equal(t, toolCallStatusTimeout, call.Status)
@@ -1111,7 +1112,8 @@ func TestDockerToolExecutorExecuteTool_ContextCanceled(t *testing.T) {
 	_, err := executor.ExecuteTool(ctx, logger, tool.name, json.RawMessage(`{"input":"payload"}`), nil, nil)
 	require.Error(t, err)
 	expected := "tool \"canceled\" encountered an error: tool internal error: execution was cancelled"
-	assert.Equal(t, expected, err.Error())
+	assert.Contains(t, err.Error(), expected)
+	require.ErrorIs(t, err, context.Canceled)
 
 	call := onlyCall(t, executor, tool.name)
 	assert.Equal(t, toolCallStatusInfrastructureError, call.Status)

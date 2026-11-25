@@ -706,30 +706,30 @@ func TestDownloadFile(t *testing.T) {
 	defer server.Close()
 
 	tests := []struct {
-		name    string
-		url     string
-		timeout time.Duration
-		want    []byte
-		wantErr bool
+		name     string
+		url      string
+		timeout  time.Duration
+		want     []byte
+		wantErrs []error
 	}{
 		{
-			name:    "successful download",
-			url:     server.URL + "/success",
-			timeout: downloadTimeout,
-			want:    expectedContent,
-			wantErr: false,
+			name:     "successful download",
+			url:      server.URL + "/success",
+			timeout:  downloadTimeout,
+			want:     expectedContent,
+			wantErrs: nil,
 		},
 		{
-			name:    "error response",
-			url:     server.URL + "/error",
-			timeout: downloadTimeout,
-			wantErr: true,
+			name:     "error response",
+			url:      server.URL + "/error",
+			timeout:  downloadTimeout,
+			wantErrs: []error{ErrDownloadFile},
 		},
 		{
-			name:    "context timeout",
-			url:     server.URL + "/timeout",
-			timeout: 1 * time.Millisecond, // Force timeout
-			wantErr: true,
+			name:     "context timeout",
+			url:      server.URL + "/timeout",
+			timeout:  1 * time.Millisecond, // Force timeout
+			wantErrs: []error{ErrDownloadFile, context.DeadlineExceeded},
 		},
 	}
 
@@ -743,9 +743,11 @@ func TestDownloadFile(t *testing.T) {
 
 			content, err := downloadFile(ctx, parsedURL)
 
-			if tt.wantErr {
+			if tt.wantErrs != nil {
 				require.Error(t, err)
-				assert.ErrorIs(t, err, ErrDownloadFile)
+				for _, wantErr := range tt.wantErrs {
+					require.ErrorIs(t, err, wantErr)
+				}
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, tt.want, content)

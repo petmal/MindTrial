@@ -664,13 +664,13 @@ func (d taskSelectionDelegate) Render(w io.Writer, m list.Model, index int, item
 // This function modifies the provided taskConfig directly.
 func DisplayTaskPicker(taskConfig *config.TaskConfig) (UserInputEvent, error) {
 	if !IsTerminal() {
-		return Exit, fmt.Errorf("%w: %v", ErrInteractiveMode, ErrTerminalRequired)
+		return Exit, fmt.Errorf("%w: %w", ErrInteractiveMode, ErrTerminalRequired)
 	}
 
 	p := tea.NewProgram(newTaskSelectionModel(taskConfig))
 	finalModel, err := p.Run() // blocking call
 	if err != nil {
-		return Exit, fmt.Errorf("%w: task selection: %v", ErrInteractiveMode, err)
+		return Exit, fmt.Errorf("%w: task selection: %w", ErrInteractiveMode, err)
 	}
 
 	picker := finalModel.(taskSelectionModel)

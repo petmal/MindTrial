@@ -158,7 +158,7 @@ func (m progressModel) View() tea.View {
 	s.WriteString("\n\n")
 
 	// Progress stats.
-	s.WriteString(fmt.Sprintf("Progress: %.1f%%\n\n", m.progressPercent*100.0))
+	fmt.Fprintf(&s, "Progress: %.1f%%\n\n", m.progressPercent*100.0)
 
 	// Progress bar.
 	s.WriteString(m.progressBar.View())
@@ -247,7 +247,7 @@ type TaskMonitor struct {
 // It returns the user action and the run result set.
 func (t *TaskMonitor) Run(ctx context.Context, tasks []config.Task) (userAction UserInputEvent, result runners.AsyncResultSet, err error) {
 	if !IsTerminal() {
-		return Exit, nil, fmt.Errorf("%w: %v", ErrInteractiveMode, ErrTerminalRequired)
+		return Exit, nil, fmt.Errorf("%w: %w", ErrInteractiveMode, ErrTerminalRequired)
 	}
 
 	// Start tasks asynchronously.
@@ -262,7 +262,10 @@ func (t *TaskMonitor) Run(ctx context.Context, tasks []config.Task) (userAction 
 
 	finalModel, err := p.Run() // blocking call
 	if err != nil {
-		return Exit, result, fmt.Errorf("%w: progress monitor: %v", ErrInteractiveMode, err)
+		if IsProgramInterrupted(err) {
+			result.Cancel()
+		}
+		return Exit, result, fmt.Errorf("%w: progress monitor: %w", ErrInteractiveMode, err)
 	}
 
 	progressModel := finalModel.(progressModel)

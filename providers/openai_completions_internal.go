@@ -411,7 +411,7 @@ func (o *openAICompletionsProvider) run(ctx context.Context, logger logging.Logg
 	if errors.Is(err, ErrFeatureNotSupported) {
 		return result, err
 	} else if err != nil {
-		return result, fmt.Errorf("%w: %v", ErrCreatePromptRequest, err)
+		return result, fmt.Errorf("%w: %w", ErrCreatePromptRequest, err)
 	}
 	request.Messages = append(request.Messages, promptMessage)
 
@@ -487,7 +487,7 @@ func (o *openAICompletionsProvider) run(ctx context.Context, logger logging.Logg
 				for _, toolCall := range candidate.Message.ToolCalls {
 					data, err := taskFilesToDataMap(ctx, task.Files)
 					if err != nil {
-						return result, fmt.Errorf("%w: %v", ErrToolSetup, err)
+						return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
 					}
 					toolResult, err := executor.ExecuteTool(ctx, logger, toolCall.Function.Name, json.RawMessage(toolCall.Function.Arguments), data, &tools.ToolCallContext{CallID: toolCall.ID, ConversationTurn: turn})
 					if runtimeErr := taskRuntimeToolError(err); runtimeErr != nil {

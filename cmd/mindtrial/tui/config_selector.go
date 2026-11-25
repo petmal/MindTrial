@@ -181,7 +181,8 @@ func (m checklistModel) View() tea.View {
 
 	// Checklist title.
 	titleStyle := lipgloss.NewStyle().Bold(true).Margin(0, 0, 1, 0)
-	s.WriteString(titleStyle.Render(m.title) + "\n")
+	s.WriteString(titleStyle.Render(m.title))
+	s.WriteString("\n")
 
 	// Checklist items in viewport.
 	s.WriteString(m.viewport.View())
@@ -221,7 +222,8 @@ func (m checklistModel) renderItems() string {
 			line = lipgloss.NewStyle().Bold(true).Render(line)
 		}
 
-		s.WriteString(line + "\n")
+		s.WriteString(line)
+		s.WriteString("\n")
 	}
 
 	return s.String()
@@ -245,7 +247,7 @@ func (m checklistModel) getIndentation(itemIdx int) string {
 // This function modifies the providers slice directly.
 func DisplayRunConfigurationPicker(providers []config.ProviderConfig) (UserInputEvent, error) {
 	if !IsTerminal() {
-		return Exit, fmt.Errorf("%w: %v", ErrInteractiveMode, ErrTerminalRequired)
+		return Exit, fmt.Errorf("%w: %w", ErrInteractiveMode, ErrTerminalRequired)
 	}
 
 	items := []checkItem{}
@@ -324,7 +326,7 @@ func DisplayRunConfigurationPicker(providers []config.ProviderConfig) (UserInput
 	p := tea.NewProgram(model)
 	finalModel, err := p.Run() // blocking call
 	if err != nil {
-		return Exit, fmt.Errorf("%w: provider configuration selection: %v", ErrInteractiveMode, err)
+		return Exit, fmt.Errorf("%w: provider configuration selection: %w", ErrInteractiveMode, err)
 	}
 
 	checklist := finalModel.(checklistModel)

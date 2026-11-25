@@ -544,7 +544,7 @@ func TestRun(t *testing.T) {
 		resetFlags()
 		require.NoError(t, flag.Set("input", "file.json"))
 
-		_, err := run(context.Background())
+		_, _, err := run(context.Background())
 		require.ErrorIs(t, err, errUnsupportedFlag)
 	})
 }

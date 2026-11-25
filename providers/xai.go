@@ -134,7 +134,7 @@ func (o *XAI) Run(ctx context.Context, logger logging.Logger, cfg config.RunConf
 	if errors.Is(err, ErrFeatureNotSupported) {
 		return result, err
 	} else if err != nil {
-		return result, fmt.Errorf("%w: %v", ErrCreatePromptRequest, err)
+		return result, fmt.Errorf("%w: %w", ErrCreatePromptRequest, err)
 	}
 	input = append(input, xai.ModelInputPartOneOfAsModelInputPart(xai.NewModelInputPartOneOf(xai.ArrayOfModelInputContentItemAsModelInputContent(&parts), "user")))
 	request.SetInput(xai.ArrayOfModelInputPartAsModelInput(&input))
@@ -236,7 +236,7 @@ func (o *XAI) Run(ctx context.Context, logger logging.Logger, cfg config.RunConf
 				functionCall := item.FunctionCall
 				data, err := taskFilesToDataMap(ctx, task.Files)
 				if err != nil {
-					return result, fmt.Errorf("%w: %v", ErrToolSetup, err)
+					return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
 				}
 				toolResult, err := executor.ExecuteTool(ctx, logger, functionCall.Name, json.RawMessage(functionCall.Arguments), data, &tools.ToolCallContext{CallID: functionCall.CallId, ConversationTurn: turn})
 				if runtimeErr := taskRuntimeToolError(err); runtimeErr != nil {

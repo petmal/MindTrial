@@ -10,12 +10,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 
 	"github.com/petmal/mindtrial/config"
+	"github.com/petmal/mindtrial/pkg/logging"
 	"github.com/petmal/mindtrial/pkg/testutils"
 	"github.com/petmal/mindtrial/pkg/utils"
 	"github.com/petmal/mindtrial/providers"
@@ -1656,6 +1658,336 @@ func TestRunnerRun(t *testing.T) {
 				assert.Equal(t, tt.want, results)
 			}
 		})
+	}
+}
+
+func TestRunnerCancellationPreservesFinishedResults(t *testing.T) {
+	completed := make(chan struct{})
+	inFlightStarted := make(chan struct{})
+	inFlightStopped := make(chan struct{})
+	var calls []string
+
+	provider := &cancellationTestProvider{
+		name: "cancellation test provider",
+		run: func(ctx context.Context, _ config.RunConfig, task config.Task) (providers.Result, error) {
+			calls = append(calls, task.Name)
+			switch task.Name {
+			case "completed":
+				close(completed)
+				return cancellationTestResult(task), nil
+			case "in-flight":
+				close(inFlightStarted)
+				<-ctx.Done()
+				close(inFlightStopped)
+				return providers.Result{}, fmt.Errorf("provider request interrupted: %w", ctx.Err())
+			default:
+				return cancellationTestResult(task), nil
+			}
+		},
+	}
+	runner := newCancellationTestRunner(provider, []config.RunConfig{{Name: "default"}})
+	tasks := cancellationTestTasks(t, "completed", "in-flight", "not-started")
+
+	resultSet, err := runner.Start(context.Background(), tasks)
+	require.NoError(t, err)
+	waitForCancellationTestSignal(t, completed)
+	waitForCancellationTestSignal(t, inFlightStarted)
+
+	resultSet.Cancel()
+	results := resultSet.GetResults()
+	waitForCancellationTestSignal(t, inFlightStopped)
+
+	assert.Equal(t, []string{"completed", "in-flight"}, calls)
+	providerResults := results[provider.Name()]
+	require.Len(t, providerResults, 1)
+	assert.Equal(t, "completed", providerResults[0].Task)
+	assert.Equal(t, Success, providerResults[0].Kind)
+}
+
+func TestRunnerRunReturnsCancellationCause(t *testing.T) {
+	started := make(chan struct{})
+	provider := &cancellationTestProvider{
+		name: "canceled synchronous runner",
+		run: func(ctx context.Context, _ config.RunConfig, _ config.Task) (providers.Result, error) {
+			close(started)
+			<-ctx.Done()
+			return providers.Result{}, ctx.Err()
+		},
+	}
+	runner := newCancellationTestRunner(provider, []config.RunConfig{{Name: "default"}})
+	ctx, cancel := context.WithCancel(context.Background())
+	tasks := cancellationTestTasks(t, "blocked")
+
+	type runOutcome struct {
+		result ResultSet
+		err    error
+	}
+	outcome := make(chan runOutcome, 1)
+	go func() {
+		result, err := runner.Run(ctx, tasks)
+		outcome <- runOutcome{result: result, err: err}
+	}()
+
+	waitForCancellationTestSignal(t, started)
+	cancel()
+
+	select {
+	case got := <-outcome:
+		require.ErrorIs(t, got.err, context.Canceled)
+		require.NotNil(t, got.result)
+		assert.Empty(t, got.result.GetResults())
+	case <-time.After(time.Second):
+		t.Fatal("Runner.Run did not return after cancellation")
+	}
+}
+
+func TestIsContextCancellation(t *testing.T) {
+	activeCtx := context.Background()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	deadlineCtx, cancelDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelDeadline()
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{
+			name: "active context",
+			ctx:  activeCtx,
+			err:  context.Canceled,
+			want: false,
+		},
+		{
+			name: "parent canceled",
+			ctx:  canceledCtx,
+			err:  context.Canceled,
+			want: true,
+		},
+		{
+			name: "wrapped canceled",
+			ctx:  canceledCtx,
+			err:  fmt.Errorf("request interrupted: %w", context.Canceled),
+			want: true,
+		},
+		{
+			name: "provider deadline with active context",
+			ctx:  activeCtx,
+			err:  context.DeadlineExceeded,
+			want: false,
+		},
+		{
+			name: "provider deadline with canceled context",
+			ctx:  canceledCtx,
+			err:  context.DeadlineExceeded,
+			want: false,
+		},
+		{
+			name: "parent deadline exceeded",
+			ctx:  deadlineCtx,
+			err:  context.DeadlineExceeded,
+			want: true,
+		},
+		{
+			name: "wrapped deadline exceeded",
+			ctx:  deadlineCtx,
+			err:  fmt.Errorf("request timed out: %w", context.DeadlineExceeded),
+			want: true,
+		},
+		{
+			name: "unrelated error",
+			ctx:  canceledCtx,
+			err:  errors.ErrUnsupported,
+			want: false,
+		},
+		{
+			name: "no error",
+			ctx:  canceledCtx,
+			err:  nil,
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isContextCancellation(tt.ctx, tt.err))
+		})
+	}
+}
+
+func TestRunnerTreatsProviderDeadlineAsTaskError(t *testing.T) {
+	provider := &cancellationTestProvider{
+		name: "provider deadline",
+		run: func(_ context.Context, _ config.RunConfig, task config.Task) (providers.Result, error) {
+			if task.Name == "deadline" {
+				return providers.Result{}, fmt.Errorf("provider request timed out: %w", context.DeadlineExceeded)
+			}
+			return cancellationTestResult(task), nil
+		},
+	}
+	runner := newCancellationTestRunner(provider, []config.RunConfig{{Name: "default"}})
+
+	resultSet, err := runner.Run(context.Background(), cancellationTestTasks(t, "deadline", "next"))
+	require.NoError(t, err)
+
+	providerResults := resultSet.GetResults()[provider.Name()]
+	require.Len(t, providerResults, 2)
+	assert.Equal(t, "deadline", providerResults[0].Task)
+	assert.Equal(t, Error, providerResults[0].Kind)
+	assert.Equal(t, "next", providerResults[1].Task)
+	assert.Equal(t, Success, providerResults[1].Kind)
+}
+
+func TestRunnerCancellationWaitsForInFlightTaskToUnwind(t *testing.T) {
+	started := make(chan struct{})
+	cancellationObserved := make(chan struct{})
+	release := make(chan struct{})
+
+	provider := &cancellationTestProvider{
+		name: "context-independent provider",
+		run: func(ctx context.Context, _ config.RunConfig, task config.Task) (providers.Result, error) {
+			close(started)
+			<-ctx.Done()
+			close(cancellationObserved)
+			<-release
+			return cancellationTestResult(task), nil
+		},
+	}
+	runner := newCancellationTestRunner(provider, []config.RunConfig{{Name: "default"}})
+	resultSet, err := runner.Start(context.Background(), cancellationTestTasks(t, "finishes-during-cancellation"))
+	require.NoError(t, err)
+	waitForCancellationTestSignal(t, started)
+
+	resultSet.Cancel()
+	waitForCancellationTestSignal(t, cancellationObserved)
+
+	resultsReady := make(chan Results, 1)
+	go func() {
+		resultsReady <- resultSet.GetResults()
+	}()
+
+	select {
+	case <-resultsReady:
+		t.Fatal("GetResults returned before the in-flight task unwound")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(release)
+	var results Results
+	select {
+	case results = <-resultsReady:
+	case <-time.After(time.Second):
+		t.Fatal("GetResults did not return after the in-flight task unwound")
+	}
+
+	require.Len(t, results[provider.Name()], 1)
+	assert.Equal(t, "finishes-during-cancellation", results[provider.Name()][0].Task)
+	assert.Equal(t, Success, results[provider.Name()][0].Kind)
+}
+
+func TestRunnerCancellationPreservesParallelResults(t *testing.T) {
+	slowStarted := make(chan struct{})
+	fastFinished := make(chan struct{})
+
+	provider := &cancellationTestProvider{
+		name: "parallel cancellation provider",
+		run: func(ctx context.Context, run config.RunConfig, task config.Task) (providers.Result, error) {
+			switch run.Name {
+			case "slow":
+				close(slowStarted)
+				<-ctx.Done()
+				return providers.Result{}, ctx.Err()
+			case "fast":
+				<-slowStarted
+				close(fastFinished)
+				return cancellationTestResult(task), nil
+			default:
+				return providers.Result{}, errors.ErrUnsupported
+			}
+		},
+	}
+	runner := newCancellationTestRunner(provider, []config.RunConfig{
+		{Name: "slow"},
+		{Name: "fast"},
+	})
+	providerConfig := runner.targets[provider]
+	providerConfig.MaxParallelRequestsPerMinute = 120
+	runner.targets[provider] = providerConfig
+
+	resultSet, err := runner.Start(context.Background(), cancellationTestTasks(t, "shared-task"))
+	require.NoError(t, err)
+	waitForCancellationTestSignal(t, fastFinished)
+	resultSet.Cancel()
+
+	results := resultSet.GetResults()
+	providerResults := results[provider.Name()]
+	require.Len(t, providerResults, 1)
+	assert.Equal(t, "fast", providerResults[0].Run)
+	assert.Equal(t, Success, providerResults[0].Kind)
+}
+
+type cancellationTestProvider struct {
+	name string
+	run  func(context.Context, config.RunConfig, config.Task) (providers.Result, error)
+}
+
+func (p *cancellationTestProvider) Name() string {
+	return p.name
+}
+
+func (p *cancellationTestProvider) Run(ctx context.Context, _ logging.Logger, run config.RunConfig, task config.Task, _ providers.ExecutionEnvironment) (providers.Result, error) {
+	return p.run(ctx, run, task)
+}
+
+func (p *cancellationTestProvider) Close(context.Context) error {
+	return nil
+}
+
+func newCancellationTestRunner(provider providers.Provider, runs []config.RunConfig) *defaultRunner {
+	providerConfig := config.ProviderConfig{
+		Name: provider.Name(),
+		Runs: runs,
+	}
+	return &defaultRunner{
+		targets: map[providers.Provider]config.ProviderConfig{
+			provider: providerConfig,
+		},
+		totalTargetCount: len(runs),
+		validatorFactory: validators.NewFactory(nil),
+		evaluationSeed:   "cancellation-test-seed",
+		logger:           zerolog.Nop(),
+	}
+}
+
+func cancellationTestTasks(t *testing.T, names ...string) []config.Task {
+	t.Helper()
+	tasks := make([]config.Task, len(names))
+	for i, name := range names {
+		tasks[i] = config.Task{
+			Name:           name,
+			ExpectedResult: utils.NewValueSet(name),
+		}
+		require.NoError(t, tasks[i].ResolveValidationRules(config.ValidationRules{}))
+	}
+	return tasks
+}
+
+func cancellationTestResult(task config.Task) providers.Result {
+	return providers.Result{
+		Title:       task.Name,
+		Explanation: "completed",
+		FinalAnswer: providers.Answer{Content: task.Name},
+	}
+}
+
+func waitForCancellationTestSignal(t *testing.T, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for cancellation test signal")
 	}
 }
 

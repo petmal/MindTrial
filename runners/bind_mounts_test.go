@@ -122,7 +122,8 @@ func TestRunnerPreflightBindMountSources(t *testing.T) {
 					if wantErr != nil {
 						require.ErrorIs(t, err, wantErr)
 						require.ErrorIs(t, err, config.ErrInvalidConfigProperty)
-						assert.Nil(t, results, "preflight failure must not start task execution")
+						require.NotNil(t, results, "preflight failure must still return an empty result set")
+						assert.Empty(t, results.GetResults())
 						assert.Contains(t, err.Error(), wantConsumer+" cannot be used")
 						assert.Equal(t, 1, strings.Count(err.Error(), strconv.Quote(source)), "each selected definition is checked once")
 						return

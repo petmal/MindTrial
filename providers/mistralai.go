@@ -102,7 +102,7 @@ func (o *MistralAI) Run(ctx context.Context, logger logging.Logger, cfg config.R
 	if errors.Is(err, ErrFeatureNotSupported) {
 		return result, err
 	} else if err != nil {
-		return result, fmt.Errorf("%w: %v", ErrCreatePromptRequest, err)
+		return result, fmt.Errorf("%w: %w", ErrCreatePromptRequest, err)
 	}
 	request.Messages = append(request.Messages, promptMessage)
 
@@ -200,7 +200,7 @@ func (o *MistralAI) Run(ctx context.Context, logger logging.Logger, cfg config.R
 					}
 					data, err := taskFilesToDataMap(ctx, task.Files)
 					if err != nil {
-						return result, fmt.Errorf("%w: %v", ErrToolSetup, err)
+						return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
 					}
 					toolResult, err := executor.ExecuteTool(ctx, logger, toolCall.Function.Name, args, data, &tools.ToolCallContext{CallID: toolCall.GetId(), ConversationTurn: turn})
 					if runtimeErr := taskRuntimeToolError(err); runtimeErr != nil {

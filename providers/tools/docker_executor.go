@@ -231,7 +231,7 @@ func (d *DockerToolExecutor) ValidateImage(ctx context.Context, image string) er
 		case errdefs.IsNotFound(err):
 			return fmt.Errorf("%w: docker image %q is not available locally. Pull the image with `docker pull %s` and try again", ErrToolNotAvailable, image, image)
 		default:
-			return fmt.Errorf("%w: failed to inspect docker image %q: %v", ErrToolInternal, image, err)
+			return fmt.Errorf("%w: failed to inspect docker image %q: %w", ErrToolInternal, image, err)
 		}
 	}
 	return nil
@@ -381,7 +381,7 @@ func (d *DockerToolExecutor) executeDockerTool(ctx context.Context, logger loggi
 	// Create a temporary directory for file mappings.
 	tempDir, err := os.MkdirTemp("", "mindtrial-tool-*")
 	if err != nil {
-		wrapErr := fmt.Errorf("%w: failed to create temporary workspace directory: %v", ErrToolInternal, err)
+		wrapErr := fmt.Errorf("%w: failed to create temporary workspace directory: %w", ErrToolInternal, err)
 		summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 		return nil, wrapErr
 	}
@@ -417,7 +417,7 @@ func (d *DockerToolExecutor) executeDockerTool(ctx context.Context, logger loggi
 			// Create a unique temporary file for this mapping and bind mount it.
 			fileMount, err := newTempFileMount(tempDir, argName, content, containerPath, false)
 			if err != nil {
-				wrapErr := fmt.Errorf("%w: failed to write argument %q to temporary file: %v", ErrToolInternal, argName, err)
+				wrapErr := fmt.Errorf("%w: failed to write argument %q to temporary file: %w", ErrToolInternal, argName, err)
 				summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 				return nil, wrapErr
 			}
@@ -434,7 +434,7 @@ func (d *DockerToolExecutor) executeDockerTool(ctx context.Context, logger loggi
 			containerPath := path.Join(filepath.ToSlash(tool.auxiliaryDir), fileName)
 			fileMount, err := newTempFileMount(tempDir, fileName, fileContent, containerPath, false)
 			if err != nil {
-				wrapErr := fmt.Errorf("%w: failed to create temporary file for auxiliary data file %q: %v", ErrToolInternal, fileName, err)
+				wrapErr := fmt.Errorf("%w: failed to create temporary file for auxiliary data file %q: %w", ErrToolInternal, fileName, err)
 				summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 				return nil, wrapErr
 			}
@@ -448,7 +448,7 @@ func (d *DockerToolExecutor) executeDockerTool(ctx context.Context, logger loggi
 	for _, containerPath := range utils.SortedKeys(tool.readOnlyFiles) {
 		fileMount, err := newTempFileMount(tempDir, "input", tool.readOnlyFiles[containerPath], containerPath, true)
 		if err != nil {
-			wrapErr := fmt.Errorf("%w: failed to write read-only input file %q: %v", ErrToolInternal, containerPath, err)
+			wrapErr := fmt.Errorf("%w: failed to write read-only input file %q: %w", ErrToolInternal, containerPath, err)
 			summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 			return nil, wrapErr
 		}
@@ -461,7 +461,7 @@ func (d *DockerToolExecutor) executeDockerTool(ctx context.Context, logger loggi
 	if tool.sharedDir != "" {
 		sharedTempDir, err := d.getSharedDir(ctx, d)
 		if err != nil {
-			wrapErr := fmt.Errorf("%w: %v", ErrToolInternal, err)
+			wrapErr := fmt.Errorf("%w: %w", ErrToolInternal, err)
 			summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 			return nil, wrapErr
 		}
@@ -542,7 +542,7 @@ func (d *DockerToolExecutor) executeDockerTool(ctx context.Context, logger loggi
 	// Create the container.
 	createResp, err := d.client.ContainerCreate(ctx, containerConfig, hostConfig, networkingConfig, nil, containerName)
 	if err != nil {
-		wrapErr := fmt.Errorf("%w: failed to create tool container (image: %q): %v", ErrToolInternal, tool.image, err)
+		wrapErr := fmt.Errorf("%w: failed to create tool container (image: %q): %w", ErrToolInternal, tool.image, err)
 		summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 		return nil, wrapErr
 	}
@@ -575,15 +575,15 @@ func (d *DockerToolExecutor) executeDockerTool(ctx context.Context, logger loggi
 	// Handle execution errors.
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		wrapErr := fmt.Errorf("%w: execution timed out after %s", ErrToolTimeout, tool.getTimeoutValue())
+		wrapErr := fmt.Errorf("%w: execution timed out after %s: %w", ErrToolTimeout, tool.getTimeoutValue(), err)
 		summary.Status, summary.TimedOut, summary.ErrorMessage = toolCallStatusTimeout, true, wrapErr.Error()
 		return nil, wrapErr
 	case errors.Is(err, context.Canceled):
-		wrapErr := fmt.Errorf("%w: execution was cancelled", ErrToolInternal)
+		wrapErr := fmt.Errorf("%w: execution was cancelled: %w", ErrToolInternal, err)
 		summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 		return nil, wrapErr
 	case err != nil:
-		wrapErr := fmt.Errorf("%w: %v", ErrToolInternal, err)
+		wrapErr := fmt.Errorf("%w: %w", ErrToolInternal, err)
 		summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 		return nil, wrapErr
 	}
@@ -615,7 +615,7 @@ func (d *DockerToolExecutor) executeDockerTool(ctx context.Context, logger loggi
 	// Get the container logs.
 	stdout, stderr, err := readDockerContainerLogs(ctx, d.client, createResp.ID, "tool", "")
 	if err != nil {
-		wrapErr := fmt.Errorf("%w: failed to retrieve tool output from tool container: %v", ErrToolInternal, err)
+		wrapErr := fmt.Errorf("%w: failed to retrieve tool output from tool container: %w", ErrToolInternal, err)
 		summary.Status, summary.ErrorMessage = toolCallStatusInfrastructureError, wrapErr.Error()
 		return nil, wrapErr
 	}

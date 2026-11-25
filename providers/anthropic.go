@@ -217,7 +217,7 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 	if errors.Is(err, ErrFeatureNotSupported) {
 		return result, err
 	} else if err != nil {
-		return result, fmt.Errorf("%w: %v", ErrCreatePromptRequest, err)
+		return result, fmt.Errorf("%w: %w", ErrCreatePromptRequest, err)
 	}
 	request.Messages = []anthropic.MessageParam{
 		anthropic.NewUserMessage(promptParts...),
@@ -289,7 +289,7 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 				if !isTerminal {
 					data, err := taskFilesToDataMap(ctx, task.Files)
 					if err != nil {
-						return result, fmt.Errorf("%w: %v", ErrToolSetup, err)
+						return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
 					}
 					toolResult, err := executor.ExecuteTool(ctx, logger, block.Name, json.RawMessage(block.Input), data, &tools.ToolCallContext{CallID: block.ID, ConversationTurn: turn})
 					if runtimeErr := taskRuntimeToolError(err); runtimeErr != nil {
