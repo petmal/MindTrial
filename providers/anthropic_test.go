@@ -192,6 +192,120 @@ func TestAnthropic_Run_BetweenToolsThinking(t *testing.T) {
 	assert.Equal(t, "high", outputConfig["effort"])
 }
 
+func TestAnthropic_Run_ThinkingDisplay(t *testing.T) {
+	tests := []struct {
+		name        string
+		modelParams config.AnthropicModelParams
+		thinking    string
+		display     *string
+		wantErr     bool
+	}{
+		{
+			name:        "display requires explicit thinking configuration",
+			modelParams: config.AnthropicModelParams{ThinkingDisplay: testutils.Ptr("summarized")},
+			wantErr:     true,
+		},
+		{
+			name: "effort uses adaptive thinking",
+			modelParams: config.AnthropicModelParams{
+				Effort:          testutils.Ptr("high"),
+				ThinkingDisplay: testutils.Ptr("omitted"),
+			},
+			thinking: "adaptive",
+			display:  testutils.Ptr(string(anthropic.ThinkingConfigAdaptiveDisplayOmitted)),
+		},
+		{
+			name: "budget uses enabled thinking",
+			modelParams: config.AnthropicModelParams{
+				ThinkingBudgetTokens: testutils.Ptr(int64(1024)), //nolint:staticcheck // Coverage for the supported legacy mode.
+				ThinkingDisplay:      testutils.Ptr("summarized"),
+			},
+			thinking: "enabled",
+			display:  testutils.Ptr(string(anthropic.ThinkingConfigEnabledDisplaySummarized)),
+		},
+		{
+			name: "omitted display is not sent",
+			modelParams: config.AnthropicModelParams{
+				Effort: testutils.Ptr("high"),
+			},
+			thinking: "adaptive",
+		},
+		{
+			name: "disabled thinking rejects display",
+			modelParams: config.AnthropicModelParams{
+				Effort:          testutils.Ptr("high"),
+				Thinking:        testutils.Ptr("disabled"),
+				ThinkingDisplay: testutils.Ptr("summarized"),
+			},
+			wantErr: true,
+		},
+		{
+			name: "between tools thinking rejects display",
+			modelParams: config.AnthropicModelParams{
+				Effort:          testutils.Ptr("high"),
+				Thinking:        testutils.Ptr("between_tools"),
+				ThinkingDisplay: testutils.Ptr("summarized"),
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requestBodies := make(chan map[string]any, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var requestBody map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				requestBodies <- requestBody
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"msg_test","type":"message","role":"assistant","model":"claude-test","content":[{"type":"thinking","thinking":"official summary","signature":"cipher"},{"type":"text","text":"done"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}`))
+			}))
+			t.Cleanup(server.Close)
+
+			provider := &Anthropic{client: anthropic.NewClient(
+				anthropicoption.WithAPIKey("test"),
+				anthropicoption.WithBaseURL(server.URL),
+			)}
+			logger := newSummaryRecordingLogger()
+			modelParams := test.modelParams
+			modelParams.MaxTokens = testutils.Ptr(int64(128))
+			_, err := provider.Run(t.Context(), logger, config.RunConfig{
+				Name:                    "test-run",
+				Model:                   "claude-test",
+				DisableStructuredOutput: true,
+				ModelParams:             modelParams,
+			}, config.Task{
+				Name:                 "t",
+				Prompt:               "Answer.",
+				ResponseResultFormat: config.NewResponseFormat("text"),
+			}, nil)
+			if test.wantErr {
+				require.ErrorIs(t, err, ErrInvalidModelParams)
+				return
+			}
+			require.NoError(t, err)
+
+			request := <-requestBodies
+			thinking, ok := request["thinking"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, test.thinking, thinking["type"])
+			if test.display == nil {
+				assert.NotContains(t, thinking, "display")
+			} else {
+				assert.Equal(t, *test.display, thinking["display"])
+			}
+
+			messages := logger.infoMessages()
+			require.Len(t, messages, 1)
+			assert.Contains(t, messages[0], "thought summary: turn 1 summary 0: official summary")
+			assert.NotContains(t, messages[0], "cipher")
+		})
+	}
+}
+
 func TestAnthropic_ConfigurePromptCaching(t *testing.T) {
 	t.Run("places breakpoint on last local tool", func(t *testing.T) {
 		p := &Anthropic{}

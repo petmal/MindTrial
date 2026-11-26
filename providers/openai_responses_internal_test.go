@@ -10,8 +10,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/petmal/mindtrial/config"
 	"github.com/petmal/mindtrial/pkg/testutils"
@@ -53,6 +58,86 @@ func TestOpenAIResponsesProvider_ExtensionPoints(t *testing.T) {
 	}
 	assert.True(t, provider.isTransientResponse(errors.ErrUnsupported))
 	assert.True(t, called)
+}
+
+func TestOpenAIResponses_Run_ReasoningSummaryParameterAndLogging(t *testing.T) {
+	tests := []struct {
+		name       string
+		summary    *string
+		wantLog    bool
+		wantReason bool
+	}{
+		{name: "omitted retains API default"},
+		{name: "configured", summary: testutils.Ptr("auto"), wantLog: true, wantReason: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var request map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "failed to read request", http.StatusBadRequest)
+					return
+				}
+				if err := json.Unmarshal(body, &request); err != nil {
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				reasoningItem := ""
+				if test.wantLog {
+					reasoningItem = `{"id":"rs-1","type":"reasoning","status":"completed","summary":[
+						{"type":"summary_text","text":"official summary"}
+					],"encrypted_content":"cipher"},`
+				}
+				_, _ = fmt.Fprintf(w, `{
+					"id":"resp-1",
+					"object":"response",
+					"status":"completed",
+					"model":"gpt-test",
+					"output":[%s
+						{"id":"msg-1","type":"message","status":"completed","role":"assistant",
+							"content":[{"type":"output_text","text":"done","annotations":[]}]}
+					],
+					"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}
+				}`, reasoningItem)
+			}))
+			t.Cleanup(server.Close)
+
+			provider := newOpenAIResponsesProvider(nil,
+				option.WithAPIKey("test"),
+				option.WithBaseURL(server.URL),
+			)
+			logger := newSummaryRecordingLogger()
+			_, err := provider.Run(t.Context(), logger, config.RunConfig{
+				Name:                    "test",
+				Model:                   "gpt-test",
+				DisableStructuredOutput: true,
+				ModelParams: openAIV3ModelParams{
+					ReasoningSummary: test.summary,
+				},
+			}, config.Task{
+				Name:                 "test",
+				Prompt:               "answer",
+				ResponseResultFormat: config.NewResponseFormat("text"),
+			}, nil)
+			require.NoError(t, err)
+
+			reasoning, hasReasoning := request["reasoning"].(map[string]any)
+			assert.Equal(t, test.wantReason, hasReasoning)
+			if hasReasoning {
+				assert.Equal(t, *test.summary, reasoning["summary"])
+			}
+			messages := logger.infoMessages()
+			if test.wantLog {
+				require.Len(t, messages, 1)
+				assert.Contains(t, messages[0], "thought summary: turn 1 summary 0: official summary")
+				assert.NotContains(t, messages[0], "cipher")
+			} else {
+				assert.Empty(t, messages)
+			}
+		})
+	}
 }
 
 func TestOpenAIResponses_Run_ServerTools_CapturedBeforeValidation(t *testing.T) {

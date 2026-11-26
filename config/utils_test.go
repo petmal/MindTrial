@@ -417,6 +417,66 @@ func TestLoadConfigFromFile(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "invalid run model reasoning-summary",
+			args: args{
+				ctx: context.Background(),
+				path: createMockFile(t, []byte(`config:
+    task-source: "tasks.yaml"
+    output-dir: "."
+    providers:
+        - name: openai
+          client-config:
+              api-key: "test-key"
+          runs:
+              - name: "Developer"
+                model: "test-model"
+                model-parameters:
+                    reasoning-summary: none
+`)),
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid run model anthropic thinking-display",
+			args: args{
+				ctx: context.Background(),
+				path: createMockFile(t, []byte(`config:
+    task-source: "tasks.yaml"
+    output-dir: "."
+    providers:
+        - name: anthropic
+          client-config:
+              api-key: "test-key"
+          runs:
+              - name: "Developer"
+                model: "test-model"
+                model-parameters:
+                    thinking-display: detailed
+`)),
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid run model alibaba thinking-display",
+			args: args{
+				ctx: context.Background(),
+				path: createMockFile(t, []byte(`config:
+    task-source: "tasks.yaml"
+    output-dir: "."
+    providers:
+        - name: alibaba
+          client-config:
+              api-key: "test-key"
+          runs:
+              - name: "Developer"
+                model: "test-model"
+                model-parameters:
+                    thinking-display: omitted
+`)),
+			},
+			wantErr: true,
+		},
+		{
 			name: "invalid run model xai reasoning-effort",
 			args: args{
 				ctx: context.Background(),
@@ -922,6 +982,7 @@ func TestLoadConfigFromFile(t *testing.T) {
                     reasoning-effort: max
                     reasoning-context: all_turns
                     reasoning-mode: pro
+                    reasoning-summary: detailed
                     text-response-format: true
                     temperature: 0.7
                     top-p: 0.95
@@ -975,6 +1036,7 @@ func TestLoadConfigFromFile(t *testing.T) {
                 model-parameters:
                     max-tokens: 4096
                     thinking-budget-tokens: 2048
+                    thinking-display: summarized
                     temperature: 0.7
                     top-p: 0.95
                     top-k: 40
@@ -1087,8 +1149,9 @@ func TestLoadConfigFromFile(t *testing.T) {
                     seed: 12345
                     disable-legacy-json-mode: true
                     stream: true
-                    enable-thinking: false
+                    enable-thinking: true
                     preserve-thinking: true
+                    thinking-display: summarized
                     thinking-budget: 8192
               - name: "Qwen3.8 Max"
                 model: "qwen3.8-max"
@@ -1191,6 +1254,7 @@ func TestLoadConfigFromFile(t *testing.T) {
 										ReasoningEffort:     testutils.Ptr("max"),
 										ReasoningContext:    testutils.Ptr("all_turns"),
 										ReasoningMode:       testutils.Ptr("pro"),
+										ReasoningSummary:    testutils.Ptr("detailed"),
 										TextResponseFormat:  true,
 										Temperature:         testutils.Ptr(float32(0.7)),
 										TopP:                testutils.Ptr(float32(0.95)),
@@ -1272,6 +1336,7 @@ func TestLoadConfigFromFile(t *testing.T) {
 									ModelParams: AnthropicModelParams{
 										MaxTokens:            testutils.Ptr(int64(4096)),
 										ThinkingBudgetTokens: testutils.Ptr(int64(2048)),
+										ThinkingDisplay:      testutils.Ptr("summarized"),
 										Temperature:          testutils.Ptr(float64(0.7)),
 										TopP:                 testutils.Ptr(float64(0.95)),
 										TopK:                 testutils.Ptr(int64(40)),
@@ -1437,8 +1502,9 @@ func TestLoadConfigFromFile(t *testing.T) {
 									Model:                "qwen-turbo",
 									MaxRequestsPerMinute: 0,
 									ModelParams: AlibabaModelParams{
-										EnableThinking:        testutils.Ptr(false),
+										EnableThinking:        testutils.Ptr(true),
 										PreserveThinking:      testutils.Ptr(true),
+										ThinkingDisplay:       testutils.Ptr("summarized"),
 										ThinkingBudget:        testutils.Ptr(int32(8192)),
 										Temperature:           testutils.Ptr(float32(0.8)),
 										TopP:                  testutils.Ptr(float32(0.9)),

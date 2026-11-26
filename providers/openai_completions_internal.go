@@ -69,6 +69,14 @@ type CompletionHandler interface {
 	ReasoningTokens(usage openai.CompletionUsage) *int64
 }
 
+// CompletionSummaryExtractor is optionally implemented by handlers that
+// expose provider-approved user-facing reasoning summaries.
+type CompletionSummaryExtractor interface {
+	// ReasoningSummaries extracts provider-approved user-facing summaries from
+	// a fully accumulated Chat Completions response.
+	ReasoningSummaries(ctx context.Context, logger logging.Logger, response openai.ChatCompletion) []string
+}
+
 // defaultCompletionHandler is the standard CompletionHandler that delegates to
 // the SDK's ChatCompletionAccumulator and uses the default ToParam() conversion.
 type defaultCompletionHandler struct {
@@ -202,6 +210,10 @@ type openAIV3ModelParams struct {
 	// Only supported by the Responses API.
 	ReasoningMode *string
 
+	// ReasoningSummary requests a user-facing reasoning summary. Only
+	// supported by the Responses API.
+	ReasoningSummary *string
+
 	// PromptCacheKey is a stable identifier used to improve prompt cache
 	// hit-rate consistency by influencing request routing. Supported by both
 	// the Responses API and the Chat Completions API.
@@ -331,6 +343,9 @@ func (o *openAICompletionsProvider) run(ctx context.Context, logger logging.Logg
 			}
 			if modelParams.ReasoningMode != nil {
 				logger.Message(ctx, logging.LevelWarn, "reasoning-mode parameter is not supported by the Chat Completions API and will be ignored")
+			}
+			if modelParams.ReasoningSummary != nil {
+				logger.Message(ctx, logging.LevelWarn, "reasoning-summary parameter is not supported by the Chat Completions API and will be ignored")
 			}
 			if modelParams.PromptCacheKey != nil {
 				request.PromptCacheKey = param.NewOpt(*modelParams.PromptCacheKey)
@@ -466,6 +481,10 @@ func (o *openAICompletionsProvider) run(ctx context.Context, logger logging.Logg
 			return result, WrapErrGenerateResponse(err)
 		} else if resp == nil {
 			return result, nil // return current result state
+		}
+
+		if extractor, ok := handler.(CompletionSummaryExtractor); ok {
+			logReasoningSummaries(ctx, logger, turn, extractor.ReasoningSummaries(ctx, logger, *resp))
 		}
 
 		cacheWriteTokens, cacheReadTokens := handler.InputCacheTokens(resp.Usage)

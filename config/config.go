@@ -591,6 +591,11 @@ type OpenAIModelParams struct {
 	// matters. Supported on GPT-5.6 and later models.
 	ReasoningMode *string `yaml:"reasoning-mode" validate:"omitempty,oneof=pro"`
 
+	// ReasoningSummary controls whether the Responses API returns a user-facing
+	// summary of the model's reasoning. Valid values: "auto", "concise",
+	// "detailed". When omitted, the model's default applies.
+	ReasoningSummary *string `yaml:"reasoning-summary" validate:"omitempty,oneof=auto concise detailed"`
+
 	// Verbosity determines how many output tokens are generated.
 	// Valid values are: "low", "medium", "high".
 	// Note: May not be supported by legacy models.
@@ -877,6 +882,14 @@ type AnthropicModelParams struct {
 	// Effort or ThinkingBudgetTokens requests an explicit mode.
 	Thinking *string `yaml:"thinking" validate:"omitempty,oneof=disabled between_tools"`
 
+	// ThinkingDisplay controls whether user-facing thinking summaries are returned.
+	// Valid values: "summarized", "omitted". When not set, the model's default
+	// display mode applies.
+	// It requires an explicit adaptive configuration through Effort or an
+	// explicit ThinkingBudgetTokens value. Disabled and between-tools modes
+	// do not support this field.
+	ThinkingDisplay *string `yaml:"thinking-display" validate:"omitempty,oneof=summarized omitted"`
+
 	// Temperature controls the randomness or "creativity" of responses.
 	// Values range from 0.0 to 1.0, with lower values making the output more focused.
 	// The default value is 1.0.
@@ -1068,6 +1081,11 @@ type AlibabaModelParams struct {
 	// EnableThinking enables hybrid thinking on supported Qwen models.
 	// Default: model-dependent.
 	EnableThinking *bool `yaml:"enable-thinking" validate:"omitempty"`
+
+	// ThinkingDisplay requests a user-facing summary of Qwen4-Max thinking.
+	// The only valid value is "summarized". It requires EnableThinking and
+	// PreserveThinking to both be explicitly set to true.
+	ThinkingDisplay *string `yaml:"thinking-display" validate:"omitempty,oneof=summarized"`
 
 	// PreserveThinking retains reasoning content across conversation turns.
 	// Default: false.

@@ -217,6 +217,7 @@ func (o *OpenAI) copyToOpenAIV3Params(openAIModelParams config.OpenAIModelParams
 	openAIV3Params.ReasoningEffort = openAIModelParams.ReasoningEffort
 	openAIV3Params.ReasoningContext = openAIModelParams.ReasoningContext
 	openAIV3Params.ReasoningMode = openAIModelParams.ReasoningMode
+	openAIV3Params.ReasoningSummary = openAIModelParams.ReasoningSummary
 	openAIV3Params.Verbosity = openAIModelParams.Verbosity
 	if openAIModelParams.Temperature != nil {
 		openAIV3Params.Temperature = utils.Ptr(float64(*openAIModelParams.Temperature))

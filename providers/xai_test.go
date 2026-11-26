@@ -360,6 +360,42 @@ func TestXAI_Run_DocumentedTokenUsage(t *testing.T) {
 	assert.Equal(t, int64(151), *usage.InputTokens+*usage.OutputTokens+*usage.ReasoningTokens)
 }
 
+func TestXAI_Run_LogsReasoningSummaries(t *testing.T) {
+	_, server := newXAIFakeServer(t, xaiFakeResponse{
+		statusCode: http.StatusOK,
+		body: xaiResponseJSON(t, "resp-1", "completed",
+			map[string]any{
+				"id":                "rs-1",
+				"type":              "reasoning",
+				"status":            "completed",
+				"summary":           []any{map[string]any{"type": "summary_text", "text": "official summary"}},
+				"content":           []any{map[string]any{"type": "reasoning_text", "text": "raw reasoning"}},
+				"encrypted_content": "cipher",
+			},
+			xaiMessageItem("msg-1", "done"),
+		),
+	})
+	provider := newXAITestProvider(t, server.URL, nil)
+	logger := newSummaryRecordingLogger()
+
+	_, err := provider.Run(t.Context(), logger, config.RunConfig{
+		Name:                    "test-run",
+		Model:                   "grok-4.7",
+		DisableStructuredOutput: true,
+	}, config.Task{
+		Name:                 "t",
+		Prompt:               "the prompt",
+		ResponseResultFormat: config.NewResponseFormat("text"),
+	}, nil)
+	require.NoError(t, err)
+
+	messages := logger.infoMessages()
+	require.Len(t, messages, 1)
+	assert.Contains(t, messages[0], "thought summary: turn 1 summary 0: official summary")
+	assert.NotContains(t, messages[0], "raw reasoning")
+	assert.NotContains(t, messages[0], "cipher")
+}
+
 func TestXAI_Run_UnstructuredOutput(t *testing.T) {
 	fake, server := newXAIFakeServer(t, xaiFakeResponse{
 		statusCode: http.StatusOK,

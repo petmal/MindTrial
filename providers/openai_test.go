@@ -95,12 +95,14 @@ func TestOpenAICopyToOpenAIV3Params(t *testing.T) {
 				ReasoningEffort:  utils.Ptr("max"),
 				ReasoningContext: utils.Ptr("all_turns"),
 				ReasoningMode:    utils.Ptr("pro"),
+				ReasoningSummary: utils.Ptr("detailed"),
 			},
 		}
 		params := buildParams(t, cfg)
 		require.Equal(t, "max", *params.ReasoningEffort)
 		require.Equal(t, "all_turns", *params.ReasoningContext)
 		require.Equal(t, "pro", *params.ReasoningMode)
+		require.Equal(t, "detailed", *params.ReasoningSummary)
 	})
 
 	t.Run("numeric parameters with type conversion", func(t *testing.T) {
@@ -153,6 +155,7 @@ func TestOpenAICopyToOpenAIV3Params(t *testing.T) {
 		require.Nil(t, params.ReasoningEffort)
 		require.Nil(t, params.ReasoningContext)
 		require.Nil(t, params.ReasoningMode)
+		require.Nil(t, params.ReasoningSummary)
 		require.Nil(t, params.Verbosity)
 		require.Nil(t, params.Temperature)
 		require.Nil(t, params.TopP)

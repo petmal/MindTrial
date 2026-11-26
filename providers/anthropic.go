@@ -117,6 +117,14 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 			if modelParams.MaxTokens != nil {
 				request.MaxTokens = *modelParams.MaxTokens
 			}
+			if modelParams.ThinkingDisplay != nil {
+				if modelParams.Effort == nil && modelParams.ThinkingBudgetTokens == nil {
+					return result, fmt.Errorf("%w: %s: thinking-display requires effort or thinking-budget-tokens", ErrInvalidModelParams, cfg.Name)
+				}
+				if modelParams.Thinking != nil {
+					return result, fmt.Errorf("%w: %s: thinking-display cannot be set when thinking is %s", ErrInvalidModelParams, cfg.Name, *modelParams.Thinking)
+				}
+			}
 			if modelParams.Effort != nil || modelParams.ThinkingBudgetTokens != nil {
 				if modelParams.Effort != nil {
 					// Adaptive thinking: Claude dynamically allocates reasoning depth.
@@ -148,6 +156,16 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 					request.Thinking = anthropic.ThinkingConfigParamUnion{
 						OfBetweenTools: &betweenTools,
 					}
+				}
+			}
+			if modelParams.ThinkingDisplay != nil {
+				switch {
+				case request.Thinking.OfAdaptive != nil:
+					request.Thinking.OfAdaptive.Display = anthropic.ThinkingConfigAdaptiveDisplay(*modelParams.ThinkingDisplay)
+				case request.Thinking.OfEnabled != nil:
+					request.Thinking.OfEnabled.Display = anthropic.ThinkingConfigEnabledDisplay(*modelParams.ThinkingDisplay)
+				default:
+					return result, fmt.Errorf("%w: %s: thinking-display is incompatible with the selected thinking mode", ErrInvalidModelParams, cfg.Name)
 				}
 			}
 			if modelParams.Temperature != nil {
@@ -248,6 +266,8 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 			return result, nil // return current result state
 		}
 
+		logReasoningSummaries(ctx, logger, turn, o.thinkingSummaries(resp))
+
 		// Thinking tokens are a subset of OutputTokens; presence distinguishes an
 		// unreported counter from a reported zero.
 		var thinkingTokens *int64
@@ -338,6 +358,17 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 			request.Messages = append(request.Messages, anthropic.NewUserMessage(toolResults...))
 		}
 	} // move to the next conversation turn
+}
+
+// thinkingSummaries returns the text of the thinking blocks in the response.
+func (o *Anthropic) thinkingSummaries(resp *anthropic.Message) []string {
+	var summaries []string
+	for _, block := range resp.Content {
+		if thinking, ok := block.AsAny().(anthropic.ThinkingBlock); ok {
+			summaries = append(summaries, thinking.Thinking)
+		}
+	}
+	return summaries
 }
 
 // sanitizeAssistantMessage removes empty text blocks from a MessageParam.

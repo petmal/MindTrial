@@ -192,6 +192,9 @@ func (o *openAIResponsesProvider) Run(ctx context.Context, logger logging.Logger
 				// object's own (SDK-native, object-scoped) extra-fields mechanism.
 				request.Reasoning.SetExtraFields(map[string]any{"mode": *modelParams.ReasoningMode})
 			}
+			if modelParams.ReasoningSummary != nil {
+				request.Reasoning.Summary = shared.ReasoningSummary(*modelParams.ReasoningSummary)
+			}
 			if modelParams.PromptCacheKey != nil {
 				request.PromptCacheKey = param.NewOpt(*modelParams.PromptCacheKey)
 			}
@@ -333,6 +336,8 @@ func (o *openAIResponsesProvider) Run(ctx context.Context, logger logging.Logger
 		} else if resp == nil {
 			return result, nil // return current result state
 		}
+
+		logReasoningSummaries(ctx, logger, turn, o.reasoningSummaries(resp))
 
 		cacheWriteTokens, cacheReadTokens := handler.InputCacheTokens(resp.Usage)
 		recordUsage(o.InputTokenAccounting, o.OutputTokenAccounting, &resp.Usage.InputTokens, &resp.Usage.OutputTokens, handler.ReasoningTokens(resp.Usage), cacheWriteTokens, cacheReadTokens, &result.usage)
@@ -639,6 +644,20 @@ func (o *openAIResponsesProvider) responseOutputText(resp *responses.Response) (
 		}
 	}
 	return other.String(), final.String()
+}
+
+// reasoningSummaries returns the summary texts of the reasoning output items in the response.
+func (o *openAIResponsesProvider) reasoningSummaries(resp *responses.Response) []string {
+	var summaries []string
+	for _, item := range resp.Output {
+		if item.Type != "reasoning" {
+			continue
+		}
+		for _, summary := range item.Summary {
+			summaries = append(summaries, summary.Text)
+		}
+	}
+	return summaries
 }
 
 // isTerminalResponseStatus reports whether the given response should terminate

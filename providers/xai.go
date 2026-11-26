@@ -200,6 +200,8 @@ func (o *XAI) Run(ctx context.Context, logger logging.Logger, cfg config.RunConf
 			return result, nil // return current result state
 		}
 
+		logReasoningSummaries(ctx, logger, turn, o.reasoningSummaries(resp))
+
 		// Parse the model response.
 		o.recordResponseUsage(resp.Usage, &result.usage)
 
@@ -286,6 +288,20 @@ func (o *XAI) Run(ctx context.Context, logger logging.Logger, cfg config.RunConf
 			return result, NewErrNoActionableContent([]byte(stopReason), stopDetails)
 		}
 	} // move to the next conversation turn
+}
+
+// reasoningSummaries returns the official summary texts of the reasoning output items in the response.
+func (o *XAI) reasoningSummaries(resp *xaiModelResponse) []string {
+	var summaries []string
+	for _, item := range resp.Output {
+		if item.Reasoning == nil {
+			continue
+		}
+		for _, summary := range item.Reasoning.Summary {
+			summaries = append(summaries, summary.Text)
+		}
+	}
+	return summaries
 }
 
 // newTextInputMessage creates an input message with the given role and text content.

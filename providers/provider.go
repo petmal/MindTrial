@@ -226,6 +226,19 @@ func logFinishReason(ctx context.Context, logger logging.Logger, stopReason stri
 	logger.Message(ctx, logging.LevelDebug, "stop reason: %q (terminal: %t)", stopReason, isTerminal)
 }
 
+// logReasoningSummaries logs the non-empty reasoning summaries returned in a single
+// conversation turn. Each summary is prefixed with its index in the returned sequence,
+// so indices remain stable even when empty summaries are skipped.
+func logReasoningSummaries(ctx context.Context, logger logging.Logger, turn int, summaries []string) {
+	thoughtLogger := logger.WithContext("thought summary: ")
+	for index, summary := range summaries {
+		if strings.TrimSpace(summary) == "" {
+			continue
+		}
+		thoughtLogger.Message(ctx, logging.LevelInfo, "turn %d summary %d: %s", turn, index, summary)
+	}
+}
+
 // AssertTurnsAvailable logs the current conversation turn and enforces the configured
 // maximum turn limit. Returns nil if no limit is configured or the limit has not been exceeded,
 // or ErrMaxTurnsExceeded if the turn count exceeds the limit.

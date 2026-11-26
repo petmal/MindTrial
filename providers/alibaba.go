@@ -10,9 +10,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"strings"
 
 	openai "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/respjson"
 	"github.com/petmal/mindtrial/config"
 	"github.com/petmal/mindtrial/pkg/logging"
 	"github.com/petmal/mindtrial/pkg/utils"
@@ -28,19 +31,23 @@ func NewAlibaba(cfg config.AlibabaClientConfig, availableTools []config.ToolConf
 	openaiProvider.FileValidator = newOpenAIFileValidator(nil, noSupportedDocumentMimeTypes)
 	openaiProvider.NewCompletionHandler = func(args any) CompletionHandler {
 		var base CompletionHandler = &defaultCompletionHandler{}
-		if hArgs, ok := args.(alibabaCompletionHandlerArgs); ok && hArgs.PreserveThinking {
-			base = &moonshotAICompletionHandler{}
+		if hArgs, ok := args.(alibabaCompletionHandlerArgs); ok {
+			if hArgs.PreserveThinking {
+				base = &alibabaReasoningCompletionHandler{
+					emitReasoningSummaries: hArgs.EmitReasoningSummaries,
+				}
+			}
 		}
-		return &alibabaCompletionHandler{CompletionHandler: base}
+		return &alibabaCompletionHandler{
+			CompletionHandler: base,
+		}
 	}
 
 	return &Alibaba{openaiProvider: openaiProvider}
 }
 
-// alibabaCompletionHandler wraps the base handler selected for reasoning content
-// handling (defaultCompletionHandler, or moonshotAICompletionHandler when
-// preserve-thinking is enabled) and overrides InputCacheTokens to additionally
-// read Alibaba's cache token counts.
+// alibabaCompletionHandler wraps the base handler selected for reasoning state
+// handling and overrides InputCacheTokens to read Alibaba's cache token counts.
 type alibabaCompletionHandler struct {
 	CompletionHandler
 }
@@ -62,12 +69,104 @@ func (h *alibabaCompletionHandler) InputCacheTokens(usage openai.CompletionUsage
 	return writeTokens, readTokens
 }
 
+func (h *alibabaCompletionHandler) ReasoningSummaries(ctx context.Context, logger logging.Logger, response openai.ChatCompletion) []string {
+	extractor, ok := h.CompletionHandler.(CompletionSummaryExtractor)
+	if !ok {
+		return nil
+	}
+	return extractor.ReasoningSummaries(ctx, logger, response)
+}
+
+const encryptedContentKey = "encrypted_content"
+
+type alibabaReasoningCompletionHandler struct {
+	defaultCompletionHandler
+	reasoning              strings.Builder
+	encryptedContent       *string
+	emitReasoningSummaries bool
+}
+
+func (h *alibabaReasoningCompletionHandler) AddChunk(ctx context.Context, logger logging.Logger, chunk openai.ChatCompletionChunk) bool {
+	for _, choice := range chunk.Choices {
+		h.appendStringField(ctx, logger, choice.Delta.JSON.ExtraFields, reasoningContentKey, &h.reasoning)
+		// Encrypted content is an opaque completed value, not a text delta.
+		// Preserve it exactly and do not concatenate streaming frames.
+		if encryptedContent, ok := h.stringField(ctx, logger, choice.Delta.JSON.ExtraFields, encryptedContentKey); ok {
+			h.encryptedContent = &encryptedContent
+		}
+	}
+	return h.defaultCompletionHandler.AddChunk(ctx, logger, chunk)
+}
+
+func (h *alibabaReasoningCompletionHandler) ToParam(ctx context.Context, logger logging.Logger, message openai.ChatCompletionMessage) openai.ChatCompletionMessageParamUnion {
+	param := h.defaultCompletionHandler.ToParam(ctx, logger, message)
+	extraFields := map[string]any{}
+
+	if h.reasoning.Len() > 0 {
+		extraFields[reasoningContentKey] = h.reasoning.String()
+	} else if reasoningContent, ok := h.stringField(ctx, logger, message.JSON.ExtraFields, reasoningContentKey); ok {
+		extraFields[reasoningContentKey] = reasoningContent
+	}
+
+	if h.encryptedContent != nil {
+		extraFields[encryptedContentKey] = *h.encryptedContent
+	} else if encryptedContent, ok := h.stringField(ctx, logger, message.JSON.ExtraFields, encryptedContentKey); ok {
+		extraFields[encryptedContentKey] = encryptedContent
+	}
+
+	if len(extraFields) > 0 {
+		param.OfAssistant.SetExtraFields(extraFields)
+	}
+	return param
+}
+
+func (h *alibabaReasoningCompletionHandler) ReasoningSummaries(ctx context.Context, logger logging.Logger, response openai.ChatCompletion) []string {
+	if !h.emitReasoningSummaries {
+		return nil
+	}
+	if h.reasoning.Len() > 0 {
+		return []string{h.reasoning.String()}
+	}
+
+	var summaries []string
+	for _, choice := range response.Choices {
+		if summary, ok := h.stringField(ctx, logger, choice.Message.JSON.ExtraFields, reasoningContentKey); ok {
+			summaries = append(summaries, summary)
+		}
+	}
+	return summaries
+}
+
+func (h *alibabaReasoningCompletionHandler) appendStringField(ctx context.Context, logger logging.Logger, extraFields map[string]respjson.Field, key string, dst *strings.Builder) {
+	value, ok := h.stringField(ctx, logger, extraFields, key)
+	if ok {
+		dst.WriteString(value)
+	}
+}
+
+func (h *alibabaReasoningCompletionHandler) stringField(ctx context.Context, logger logging.Logger, extraFields map[string]respjson.Field, key string) (string, bool) {
+	raw, ok := extractExtraFieldRaw(extraFields, key)
+	if !ok {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		logger.Error(ctx, slog.LevelWarn, err, "failed to unmarshal %s from response metadata", key)
+		return "", false
+	}
+	return value, true
+}
+
 // alibabaCompletionHandlerArgs is Alibaba-specific input to the fixed
 // NewCompletionHandler factory set in NewAlibaba.
 type alibabaCompletionHandlerArgs struct {
 	// PreserveThinking requests that reasoning content be retained across
 	// conversation turns.
 	PreserveThinking bool
+
+	// EmitReasoningSummaries permits logging reasoning_content as a
+	// user-facing summary. It is enabled only by summarized thinking display.
+	EmitReasoningSummaries bool
 }
 
 // Alibaba implements the Provider interface for Alibaba models.
@@ -84,6 +183,7 @@ func (a Alibaba) Name() string {
 func (a *Alibaba) Run(ctx context.Context, logger logging.Logger, cfg config.RunConfig, task config.Task, environment ExecutionEnvironment) (result Result, err error) {
 	openAIV3Params := openAIV3ModelParams{ExtraFields: map[string]any{}}
 	var preserveThinking bool
+	var emitReasoningSummaries bool
 
 	// Alibaba Qwen models prefer legacy-json-schema instructions by default
 	// unless structured output is explicitly disabled.
@@ -93,15 +193,27 @@ func (a *Alibaba) Run(ctx context.Context, logger logging.Logger, cfg config.Run
 
 	if cfg.ModelParams != nil {
 		if alibabaParams, ok := cfg.ModelParams.(config.AlibabaModelParams); ok {
+			if alibabaParams.ThinkingDisplay != nil {
+				if alibabaParams.EnableThinking == nil || !*alibabaParams.EnableThinking {
+					return result, fmt.Errorf("%w: %s: thinking-display requires enable-thinking=true", ErrInvalidModelParams, cfg.Name)
+				}
+				if alibabaParams.PreserveThinking == nil || !*alibabaParams.PreserveThinking {
+					return result, fmt.Errorf("%w: %s: thinking-display requires preserve-thinking=true", ErrInvalidModelParams, cfg.Name)
+				}
+			}
 			a.copyToOpenAIV3Params(alibabaParams, &openAIV3Params)
 			preserveThinking = alibabaParams.PreserveThinking != nil && *alibabaParams.PreserveThinking
+			emitReasoningSummaries = alibabaParams.ThinkingDisplay != nil
 		} else {
 			return result, fmt.Errorf("%w: %s", ErrInvalidModelParams, cfg.Name)
 		}
 	}
 	cfg.ModelParams = openAIV3Params
 
-	return a.openaiProvider.run(ctx, logger, cfg, task, environment, alibabaCompletionHandlerArgs{PreserveThinking: preserveThinking})
+	return a.openaiProvider.run(ctx, logger, cfg, task, environment, alibabaCompletionHandlerArgs{
+		PreserveThinking:       preserveThinking,
+		EmitReasoningSummaries: emitReasoningSummaries,
+	})
 }
 
 func (a *Alibaba) Close(ctx context.Context) error {
@@ -139,6 +251,9 @@ func (a *Alibaba) copyToOpenAIV3Params(alibabaParams config.AlibabaModelParams, 
 	}
 	if alibabaParams.ThinkingBudget != nil {
 		openAIV3Params.ExtraFields["thinking_budget"] = *alibabaParams.ThinkingBudget
+	}
+	if alibabaParams.ThinkingDisplay != nil {
+		openAIV3Params.ExtraFields["thinking_display"] = *alibabaParams.ThinkingDisplay
 	}
 	openAIV3Params.ReasoningEffort = alibabaParams.ReasoningEffort
 	if alibabaParams.Temperature != nil {

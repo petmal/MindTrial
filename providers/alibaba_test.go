@@ -10,12 +10,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 
 	openai "github.com/openai/openai-go/v3"
 	"github.com/petmal/mindtrial/config"
 	"github.com/petmal/mindtrial/pkg/testutils"
 	"github.com/petmal/mindtrial/pkg/utils"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -225,6 +230,18 @@ func TestAlibabaCopyToOpenAIV3Params(t *testing.T) {
 		require.Equal(t, int32(8192), params.ExtraFields["thinking_budget"])
 	})
 
+	t.Run("thinking display copies through without changing other parameters", func(t *testing.T) {
+		modelParams := config.AlibabaModelParams{
+			ThinkingDisplay:  utils.Ptr("summarized"),
+			EnableThinking:   utils.Ptr(true),
+			PreserveThinking: utils.Ptr(true),
+		}
+		params := buildParams(t, config.RunConfig{ModelParams: modelParams})
+		require.Equal(t, "summarized", params.ExtraFields["thinking_display"])
+		require.Equal(t, true, params.ExtraFields["enable_thinking"])
+		require.Equal(t, true, params.ExtraFields["preserve_thinking"])
+	})
+
 	t.Run("ReasoningEffort and MaxCompletionTokens copied", func(t *testing.T) {
 		modelParams := config.AlibabaModelParams{
 			ReasoningEffort:     utils.Ptr("xhigh"),
@@ -256,13 +273,69 @@ func TestAlibabaCopyToOpenAIV3Params(t *testing.T) {
 	})
 }
 
+func TestAlibaba_Run_ThinkingDisplayRequiresReasoningPreservation(t *testing.T) {
+	tests := []struct {
+		name             string
+		enableThinking   *bool
+		preserveThinking *bool
+	}{
+		{
+			name:             "enable-thinking is required",
+			preserveThinking: utils.Ptr(true),
+		},
+		{
+			name:           "enable-thinking must be true",
+			enableThinking: utils.Ptr(false),
+		},
+		{
+			name:           "preserve-thinking is required",
+			enableThinking: utils.Ptr(true),
+		},
+		{
+			name:             "preserve-thinking must be true",
+			enableThinking:   utils.Ptr(true),
+			preserveThinking: utils.Ptr(false),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			provider := NewAlibaba(config.AlibabaClientConfig{APIKey: "test-key"}, nil)
+			_, err := provider.Run(t.Context(), testutils.NewTestLogger(t), config.RunConfig{
+				Name:                    "qwen-summary",
+				Model:                   "qwen4-max",
+				DisableStructuredOutput: true,
+				ModelParams: config.AlibabaModelParams{
+					ThinkingDisplay:  utils.Ptr("summarized"),
+					EnableThinking:   test.enableThinking,
+					PreserveThinking: test.preserveThinking,
+				},
+			}, config.Task{
+				Name:                 "test",
+				Prompt:               "Answer.",
+				ResponseResultFormat: config.NewResponseFormat("text"),
+			}, nil)
+			require.ErrorIs(t, err, ErrInvalidModelParams)
+		})
+	}
+}
+
 func TestAlibaba_CompletionHandlerSelection(t *testing.T) {
 	provider := NewAlibaba(config.AlibabaClientConfig{APIKey: "test-key"}, nil)
 
 	t.Run("PreserveThinking enabled selects the reasoning-preserving handler", func(t *testing.T) {
-		handler := provider.openaiProvider.NewCompletionHandler(alibabaCompletionHandlerArgs{PreserveThinking: true})
+		handler := provider.openaiProvider.NewCompletionHandler(alibabaCompletionHandlerArgs{
+			PreserveThinking:       true,
+			EmitReasoningSummaries: true,
+		})
 		require.IsType(t, &alibabaCompletionHandler{}, handler)
-		require.IsType(t, &moonshotAICompletionHandler{}, handler.(*alibabaCompletionHandler).CompletionHandler)
+		require.IsType(t, &alibabaReasoningCompletionHandler{}, handler.(*alibabaCompletionHandler).CompletionHandler)
+		assert.True(t, handler.(*alibabaCompletionHandler).CompletionHandler.(*alibabaReasoningCompletionHandler).emitReasoningSummaries)
+	})
+
+	t.Run("summary emission defaults to false", func(t *testing.T) {
+		handler := provider.openaiProvider.NewCompletionHandler(alibabaCompletionHandlerArgs{PreserveThinking: true})
+		reasoningHandler := handler.(*alibabaCompletionHandler).CompletionHandler.(*alibabaReasoningCompletionHandler)
+		assert.False(t, reasoningHandler.emitReasoningSummaries)
 	})
 
 	t.Run("PreserveThinking disabled keeps the default handler", func(t *testing.T) {
@@ -276,6 +349,201 @@ func TestAlibaba_CompletionHandlerSelection(t *testing.T) {
 		require.IsType(t, &alibabaCompletionHandler{}, handler)
 		require.IsType(t, &defaultCompletionHandler{}, handler.(*alibabaCompletionHandler).CompletionHandler)
 	})
+}
+
+func TestAlibaba_Run_SummaryModeReplaysEncryptedThinking(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%t", streaming), func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "failed to read request", http.StatusBadRequest)
+					return
+				}
+				var request map[string]any
+				if err := json.Unmarshal(body, &request); err != nil {
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+
+				mu.Lock()
+				index := len(requests)
+				requests = append(requests, request)
+				mu.Unlock()
+
+				toolCall := index < 2
+				if streaming {
+					writeAlibabaStreamResponse(t, w, index, toolCall)
+					return
+				}
+				writeAlibabaNonStreamingResponse(t, w, index, toolCall)
+			}))
+			t.Cleanup(server.Close)
+
+			tool := config.ToolConfig{
+				Name:        "available-tool",
+				Image:       "available-tool:latest",
+				Description: "An available tool.",
+				Parameters:  map[string]any{"type": "object"},
+			}
+			provider := NewAlibaba(config.AlibabaClientConfig{
+				APIKey:   "test",
+				Endpoint: server.URL,
+			}, []config.ToolConfig{tool})
+			task := config.Task{
+				Name:                 "two tools",
+				Prompt:               "Use tools twice.",
+				ResponseResultFormat: config.NewResponseFormat("text"),
+				ToolSelector:         &config.ToolSelector{Tools: []config.ToolSelection{{Name: tool.Name}}},
+			}
+			task.ResolveToolSelector(config.ToolSelector{})
+			runCfg := config.RunConfig{
+				Name:                    "qwen-summary",
+				Model:                   "qwen4-max",
+				DisableStructuredOutput: true,
+				ModelParams: config.AlibabaModelParams{
+					ThinkingDisplay:  utils.Ptr("summarized"),
+					EnableThinking:   utils.Ptr(true),
+					PreserveThinking: utils.Ptr(true),
+					Stream:           streaming,
+				},
+			}
+			logger := newSummaryRecordingLogger()
+
+			result, err := provider.Run(t.Context(), logger, runCfg, task, nil)
+			require.NoError(t, err)
+			assert.Equal(t, "done", result.GetFinalAnswerContent())
+
+			mu.Lock()
+			recordedRequests := append([]map[string]any(nil), requests...)
+			mu.Unlock()
+			require.Len(t, recordedRequests, 3)
+			for _, request := range recordedRequests {
+				assert.Equal(t, "summarized", request["thinking_display"])
+				assert.Equal(t, true, request["enable_thinking"])
+				assert.Equal(t, true, request["preserve_thinking"])
+			}
+
+			secondMessages := recordedRequests[1]["messages"].([]any)
+			secondAssistant := lastAlibabaAssistantMessage(t, secondMessages)
+			assert.Equal(t, "summary-1", secondAssistant["reasoning_content"])
+			assert.Equal(t, "cipher-1", secondAssistant["encrypted_content"])
+
+			thirdMessages := recordedRequests[2]["messages"].([]any)
+			assistantMessages := alibabaAssistantMessages(t, thirdMessages)
+			require.Len(t, assistantMessages, 2)
+			assert.Equal(t, "cipher-1", assistantMessages[0]["encrypted_content"])
+			assert.Equal(t, "cipher-2", assistantMessages[1]["encrypted_content"])
+			assert.Equal(t, "summary-2", assistantMessages[1]["reasoning_content"])
+
+			summaries := logger.infoMessages()
+			require.Len(t, summaries, 3)
+			assert.Contains(t, summaries[0], "thought summary: turn 1 summary 0: summary-1")
+			assert.Contains(t, summaries[1], "thought summary: turn 2 summary 0: summary-2")
+			assert.Contains(t, summaries[2], "thought summary: turn 3 summary 0: summary-3")
+			for _, summary := range summaries {
+				assert.NotContains(t, summary, "cipher-")
+			}
+		})
+	}
+}
+
+func writeAlibabaNonStreamingResponse(t *testing.T, w http.ResponseWriter, index int, toolCall bool) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	if toolCall {
+		_, err := fmt.Fprintf(w, `{
+			"id":"chatcmpl-%d",
+			"object":"chat.completion",
+			"created":0,
+			"model":"qwen4-max",
+			"choices":[{
+				"index":0,
+				"finish_reason":"tool_calls",
+				"message":{
+					"role":"assistant",
+					"content":"",
+					"reasoning_content":"summary-%d",
+					"encrypted_content":"cipher-%d",
+					"tool_calls":[{
+						"id":"call-%d",
+						"type":"function",
+						"function":{"name":"unknown-tool","arguments":"{}"}
+					}]
+				}
+			}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+		}`, index+1, index+1, index+1, index+1)
+		require.NoError(t, err)
+		return
+	}
+	_, err := io.WriteString(w, `{
+		"id":"chatcmpl-final",
+		"object":"chat.completion",
+		"created":0,
+		"model":"qwen4-max",
+		"choices":[{
+			"index":0,
+			"finish_reason":"stop",
+			"message":{
+				"role":"assistant",
+				"content":"done",
+				"reasoning_content":"summary-3",
+				"encrypted_content":"cipher-3"
+			}
+		}],
+		"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+	}`)
+	require.NoError(t, err)
+}
+
+func writeAlibabaStreamResponse(t *testing.T, w http.ResponseWriter, index int, toolCall bool) {
+	t.Helper()
+	w.Header().Set("Content-Type", "text/event-stream")
+	turn := index + 1
+	chunks := []string{
+		fmt.Sprintf(`{"id":"chatcmpl-%d","object":"chat.completion.chunk","created":0,"model":"qwen4-max","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"summary-%d"},"finish_reason":null}]}`, turn, turn),
+		fmt.Sprintf(`{"id":"chatcmpl-%d","object":"chat.completion.chunk","created":0,"model":"qwen4-max","choices":[{"index":0,"delta":{"encrypted_content":"cipher-%d"},"finish_reason":null}]}`, turn, turn),
+	}
+	if toolCall {
+		chunks = append(chunks,
+			fmt.Sprintf(`{"id":"chatcmpl-%d","object":"chat.completion.chunk","created":0,"model":"qwen4-max","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-%d","type":"function","function":{"name":"unknown-tool","arguments":"{}"}}]},"finish_reason":null}]}`, turn, turn),
+			fmt.Sprintf(`{"id":"chatcmpl-%d","object":"chat.completion.chunk","created":0,"model":"qwen4-max","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`, turn),
+		)
+	} else {
+		chunks = append(chunks,
+			fmt.Sprintf(`{"id":"chatcmpl-%d","object":"chat.completion.chunk","created":0,"model":"qwen4-max","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}`, turn),
+			fmt.Sprintf(`{"id":"chatcmpl-%d","object":"chat.completion.chunk","created":0,"model":"qwen4-max","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, turn),
+		)
+	}
+	for _, chunk := range chunks {
+		_, err := fmt.Fprintf(w, "data: %s\n\n", chunk)
+		require.NoError(t, err)
+	}
+	_, err := io.WriteString(w, "data: [DONE]\n\n")
+	require.NoError(t, err)
+}
+
+func alibabaAssistantMessages(t *testing.T, messages []any) []map[string]any {
+	t.Helper()
+	var assistants []map[string]any
+	for _, raw := range messages {
+		message, ok := raw.(map[string]any)
+		require.True(t, ok)
+		if message["role"] == "assistant" {
+			assistants = append(assistants, message)
+		}
+	}
+	return assistants
+}
+
+func lastAlibabaAssistantMessage(t *testing.T, messages []any) map[string]any {
+	t.Helper()
+	assistants := alibabaAssistantMessages(t, messages)
+	require.NotEmpty(t, assistants)
+	return assistants[len(assistants)-1]
 }
 
 func TestAlibabaCompletionHandler_InputCacheTokens(t *testing.T) {
@@ -292,11 +560,11 @@ func TestAlibabaCompletionHandler_InputCacheTokens(t *testing.T) {
 		{name: "top-level cached_tokens is ignored", usageJSON: `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cached_tokens":9,"prompt_tokens_details":{"cached_tokens":4}}`, read: testutils.Ptr(int64(4))},
 	}
 
-	// A top-level cached_tokens must be ignored: the wrapped Moonshot handler would
-	// otherwise report it, making cache accounting depend on preserve-thinking.
+	// A top-level cached_tokens must be ignored so cache accounting does not
+	// depend on preserve-thinking or the selected completion handler.
 	wrapped := map[string]CompletionHandler{
-		"default handler":  &defaultCompletionHandler{},
-		"moonshot handler": &moonshotAICompletionHandler{},
+		"default handler":   &defaultCompletionHandler{},
+		"reasoning handler": &alibabaReasoningCompletionHandler{},
 	}
 	for wrappedName, base := range wrapped {
 		handler := &alibabaCompletionHandler{CompletionHandler: base}

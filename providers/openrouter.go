@@ -136,6 +136,41 @@ func (h *openRouterCompletionHandler) ToParam(ctx context.Context, logger loggin
 	return result
 }
 
+func (h *openRouterCompletionHandler) ReasoningSummaries(ctx context.Context, logger logging.Logger, response openai.ChatCompletion) []string {
+	if h.reasoningDetails != nil {
+		return h.summariesFromDetails(h.reasoningDetails)
+	}
+
+	var summaries []string
+	for _, choice := range response.Choices {
+		raw, ok := extractExtraFieldRaw(choice.Message.JSON.ExtraFields, "reasoning_details")
+		if !ok {
+			continue
+		}
+		var details []map[string]any
+		if err := json.Unmarshal([]byte(raw), &details); err != nil {
+			logger.Error(ctx, slog.LevelWarn, err, "failed to unmarshal OpenRouter reasoning_details")
+			continue
+		}
+		summaries = append(summaries, h.summariesFromDetails(details)...)
+	}
+	return summaries
+}
+
+// summariesFromDetails returns the summary texts of the reasoning.summary entries in the details.
+func (h *openRouterCompletionHandler) summariesFromDetails(details []map[string]any) []string {
+	var summaries []string
+	for _, detail := range details {
+		if detailType, _ := detail["type"].(string); detailType != "reasoning.summary" {
+			continue
+		}
+		if summary, ok := detail["summary"].(string); ok {
+			summaries = append(summaries, summary)
+		}
+	}
+	return summaries
+}
+
 func (h *openRouterCompletionHandler) mergeReasoningDetails(ctx context.Context, logger logging.Logger, extraFields map[string]respjson.Field) {
 	raw, ok := extractExtraFieldRaw(extraFields, "reasoning_details")
 	if !ok {
