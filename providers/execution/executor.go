@@ -12,7 +12,6 @@ package execution
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"time"
 
 	"github.com/sethvargo/go-retry"
@@ -27,18 +26,16 @@ import (
 // before each retry attempt. The callback receives the next retry attempt number
 // and the delay duration.
 func BackoffWithCallback(onBackoff func(nextRetryAttempt uint64, nextDelay time.Duration), next retry.Backoff) retry.Backoff {
-	var retryCounter uint64 = 0
-	return retry.BackoffFunc(func() (nextDelay time.Duration, stop bool) {
-		nextDelay, stop = next.Next()
+	return func(attempt uint64) (nextDelay time.Duration, stop bool) {
+		nextDelay, stop = next(attempt)
 		if stop {
 			return
 		}
 
-		nextRetry := atomic.AddUint64(&retryCounter, 1)
-		onBackoff(nextRetry, nextDelay)
+		onBackoff(attempt+1, nextDelay)
 
 		return
-	})
+	}
 }
 
 // Executor provides a unified way to execute provider tasks with retry logic and rate limiting.

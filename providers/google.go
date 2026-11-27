@@ -185,7 +185,9 @@ func (o *GoogleAI) Run(ctx context.Context, logger logging.Logger, cfg config.Ru
 	} else if err != nil {
 		return result, fmt.Errorf("%w: %w", ErrCreatePromptRequest, err)
 	}
-	request.Input = genai.Ptr(interactions.NewInteractionsInput(promptContent))
+	request.Input = genai.Ptr(interactions.NewInteractionsInput([]interactions.Step{
+		interactions.NewStep(interactions.UserInputStep{Content: promptContent}),
+	}))
 
 	// Disable SDK retries: they resend the identical request without an idempotency key,
 	// which can create duplicate billed interactions. MindTrial's retry policy restarts the

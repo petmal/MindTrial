@@ -414,7 +414,7 @@ func TestGoogle_Run_SingleTurn(t *testing.T) {
 
 	requests := fake.recordedRequests()
 	require.Len(t, requests, 1)
-	assert.Equal(t, "/v1beta/interactions", fake.paths[0])
+	assert.Equal(t, "/v1/interactions", fake.paths[0])
 	request := requests[0]
 	assert.Equal(t, "gemini-test", request["model"])
 	assert.Equal(t, true, request["store"])
@@ -439,7 +439,12 @@ func TestGoogle_Run_SingleTurn(t *testing.T) {
 
 	input := request["input"].([]any)
 	require.Len(t, input, 1)
-	assert.Equal(t, map[string]any{"type": "text", "text": "the prompt"}, input[0])
+	assert.Equal(t, map[string]any{
+		"type": "user_input",
+		"content": []any{
+			map[string]any{"type": "text", "text": "the prompt"},
+		},
+	}, input[0])
 }
 
 func TestGoogle_Run_TextResponseFormat(t *testing.T) {

@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sethvargo/go-retry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -39,19 +38,18 @@ func TestBackoffWithCallback(t *testing.T) {
 	}
 
 	// Create a simple backoff that returns 3 delays then stops.
-	baseBackoff := retry.BackoffFunc(func() (time.Duration, bool) {
-		callCount := len(callbackCalls)
-		if callCount >= 3 {
+	baseBackoff := func(attempt uint64) (time.Duration, bool) {
+		if attempt >= 3 {
 			return 0, true // stop after 3 calls
 		}
-		return time.Duration(callCount+1) * time.Millisecond, false
-	})
+		return time.Duration(attempt+1) * time.Millisecond, false
+	}
 
 	backoff := BackoffWithCallback(callback, baseBackoff)
 
 	// Test the backoff behavior
 	for i := 0; i < 5; i++ {
-		delay, stop := backoff.Next()
+		delay, stop := backoff(uint64(i)) //nolint:gosec
 		if stop {
 			break
 		}
