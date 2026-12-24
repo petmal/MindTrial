@@ -9,6 +9,9 @@ package execution
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -438,6 +441,18 @@ func TestExecutor_Execute_PreservesMetadataOnError(t *testing.T) {
 	})
 }
 
+type attemptLogRecorder struct {
+	logging.Logger
+	lines []string
+}
+
+func (l *attemptLogRecorder) Message(ctx context.Context, level slog.Level, msg string, args ...any) {
+	if level == logging.LevelDebug && strings.HasPrefix(msg, "execution attempt ") {
+		l.lines = append(l.lines, fmt.Sprintf(msg, args...))
+	}
+	l.Logger.Message(ctx, level, msg, args...)
+}
+
 func TestExecutor_Execute_PreservesMetadataOnSuccess(t *testing.T) {
 	provider, err := createMockProvider("test-provider")
 	require.NoError(t, err)
@@ -460,10 +475,14 @@ func TestExecutor_Execute_PreservesMetadataOnSuccess(t *testing.T) {
 		assert.NotEmpty(t, directRes.GetPrompts(), "provider should populate prompts on success")
 		assert.NotNil(t, directRes.GetUsage().InputTokens, "provider should populate usage on success")
 
-		res, err := executor.Execute(context.Background(), logger, task, nil)
+		log := &attemptLogRecorder{Logger: logger}
+		res, err := executor.Execute(context.Background(), log, task, nil)
 		require.NoError(t, err)
 		assert.NotEmpty(t, res.GetPrompts(), "prompts must be populated on success")
 		assert.NotNil(t, res.GetUsage().InputTokens, "usage must be populated on success")
+		require.Len(t, log.lines, 2)
+		assert.Equal(t, "execution attempt 1 started", log.lines[0])
+		assert.Contains(t, log.lines[1], "execution attempt 1 ended error=false provider_called=true")
 	})
 
 	t.Run("with retry", func(t *testing.T) {
@@ -481,10 +500,20 @@ func TestExecutor_Execute_PreservesMetadataOnSuccess(t *testing.T) {
 			ExpectedResult: utils.NewValueSet("expected answer"),
 		}
 
-		res, err := executor.Execute(context.Background(), logger, task, nil)
+		log := &attemptLogRecorder{Logger: logger}
+		res, err := executor.Execute(context.Background(), log, task, nil)
 		require.NoError(t, err)
 		assert.NotEmpty(t, res.GetPrompts(), "prompts must be populated on retry success")
-		assert.NotNil(t, res.GetUsage().InputTokens, "usage must be populated on retry success")
+		require.NotNil(t, res.GetUsage().InputTokens, "usage must be populated on retry success")
+		require.Len(t, log.lines, 4)
+		assert.Equal(t, "execution attempt 1 started", log.lines[0])
+		assert.Contains(t, log.lines[1], "execution attempt 1 ended error=true provider_called=true")
+		assert.Equal(t, "execution attempt 2 started", log.lines[2])
+		assert.Contains(t, log.lines[3], "execution attempt 2 ended error=false provider_called=true")
+		for _, line := range []string{log.lines[1], log.lines[3]} {
+			assert.Contains(t, line, fmt.Sprintf("request_ns=%d input=%d output=%s",
+				res.GetDuration().Nanoseconds(), *res.GetUsage().InputTokens, logging.UnknownLogValue))
+		}
 	})
 }
 

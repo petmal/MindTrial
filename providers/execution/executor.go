@@ -112,13 +112,30 @@ func (e *Executor) Execute(ctx context.Context, logger logging.Logger, task conf
 		attempt = runStandalone
 	}
 
+	var attemptNumber int
 	return e.execute(ctx, logger, func(attemptCtx context.Context) (providers.Result, error) {
 		if err := e.waitForCapacity(attemptCtx, logger); err != nil {
 			return providers.Result{}, err
 		}
-		return attempt(attemptCtx, func(environment providers.ExecutionEnvironment) (providers.Result, error) {
+		// Count only admitted attempts. The task logger already carries the trace ID.
+		attemptNumber++
+		logger.Message(attemptCtx, logging.LevelDebug, "execution attempt %d started", attemptNumber)
+		started := time.Now()
+		providerCalled := false
+		result, err := attempt(attemptCtx, func(environment providers.ExecutionEnvironment) (providers.Result, error) {
+			providerCalled = true
 			return e.runProvider(attemptCtx, logger, task, environment)
 		})
+		// Log reported usage before a retry can replace this result. Validation happens later.
+		usage := result.GetUsage()
+		logger.Message(attemptCtx, logging.LevelDebug,
+			"execution attempt %d ended error=%t provider_called=%t elapsed_ns=%d request_ns=%d "+
+				"input=%s output=%s reasoning=%s cache_read=%s cache_write=%s input_accounting=%q output_accounting=%q",
+			attemptNumber, err != nil, providerCalled, time.Since(started).Nanoseconds(), result.GetDuration().Nanoseconds(),
+			logging.FormatLogInt64(usage.InputTokens), logging.FormatLogInt64(usage.OutputTokens),
+			logging.FormatLogInt64(usage.ReasoningTokens), logging.FormatLogInt64(usage.InputCacheReadTokens),
+			logging.FormatLogInt64(usage.InputCacheWriteTokens), usage.InputTokenAccounting, usage.OutputTokenAccounting)
+		return result, err
 	})
 }
 

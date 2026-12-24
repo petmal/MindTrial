@@ -776,13 +776,9 @@ type GoogleAIModelParams struct {
 	// This setting only applies to tasks with tools enabled.
 	TextResponseFormatWithTools bool `yaml:"text-response-format-with-tools" validate:"omitempty"`
 
-	// ThinkingLevel controls the maximum depth of the model's internal reasoning process.
-	// Valid values: "minimal", "low", "medium", "high". The default is model-dependent.
-	// - "minimal": Minimizes reasoning for lowest latency; does not guarantee thinking is disabled
-	// - "low": Minimizes latency and cost, best for simple instruction following
-	// - "medium": Balances reasoning depth and latency
-	// - "high": Maximizes reasoning depth, the model may take longer but output is more carefully reasoned
-	ThinkingLevel *string `yaml:"thinking-level" validate:"omitempty,oneof=minimal low medium high"`
+	// ThinkingLevel controls reasoning depth. Supported levels and defaults vary by model.
+	// Omit it to use the model default. Higher levels can increase latency and token usage.
+	ThinkingLevel *string `yaml:"thinking-level" validate:"omitempty,oneof=minimal low medium high xhigh"`
 
 	// ThinkingSummaries controls whether summaries of the model's internal reasoning are returned.
 	// Valid values: "auto" (include summaries when available), "none" (no summaries).

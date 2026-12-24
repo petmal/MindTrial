@@ -186,6 +186,7 @@ func TestGoogle_MapModelParamValues(t *testing.T) {
 	assert.Equal(t, genai.Ptr(interactions.ThinkingLevelLow), p.mapThinkingLevel("low"))
 	assert.Equal(t, genai.Ptr(interactions.ThinkingLevelMedium), p.mapThinkingLevel("medium"))
 	assert.Equal(t, genai.Ptr(interactions.ThinkingLevelHigh), p.mapThinkingLevel("high"))
+	assert.Equal(t, genai.Ptr(interactions.ThinkingLevelXhigh), p.mapThinkingLevel("xhigh"))
 	assert.Nil(t, p.mapThinkingLevel("unknown"))
 
 	assert.Equal(t, genai.Ptr(interactions.ThinkingSummariesAuto), p.mapThinkingSummaries("auto"))

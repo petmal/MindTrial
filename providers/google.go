@@ -352,6 +352,8 @@ func (o *GoogleAI) mapThinkingLevel(level string) *interactions.ThinkingLevel {
 		return genai.Ptr(interactions.ThinkingLevelMedium)
 	case "high":
 		return genai.Ptr(interactions.ThinkingLevelHigh)
+	case "xhigh":
+		return genai.Ptr(interactions.ThinkingLevelXhigh)
 	default:
 		return nil
 	}
