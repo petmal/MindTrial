@@ -178,7 +178,28 @@ func NewErrAPIResponse(cause error, body []byte) *ErrAPIResponse {
 
 // WrapErrRetryable wraps an error as retryable, preserving the original error chain.
 func WrapErrRetryable(err error) error {
-	return fmt.Errorf("%w: %w", ErrRetryable, err)
+	return WrapErrRetryableAfter(err, 0)
+}
+
+// WrapErrRetryableAfter marks err as retryable with a minimum delay before the next retry.
+func WrapErrRetryableAfter(err error, delay time.Duration) error {
+	retryable := ErrRetryable
+	if delay > 0 {
+		retryable = retryAfterError(delay)
+	}
+	return fmt.Errorf("%w: %w", retryable, err)
+}
+
+// retryAfterError adds a delay to ErrRetryable, leaving the provider error intact.
+type retryAfterError time.Duration
+
+func (retryAfterError) Error() string { return ErrRetryable.Error() }
+func (retryAfterError) Unwrap() error { return ErrRetryable }
+
+// RetryAfter returns the provider's minimum retry delay, or zero if none was given.
+func RetryAfter(err error) time.Duration {
+	delay, _ := errors.AsType[retryAfterError](err)
+	return time.Duration(delay)
 }
 
 // WrapErrGenerateResponse wraps an error as a generate response error, preserving the original error chain.

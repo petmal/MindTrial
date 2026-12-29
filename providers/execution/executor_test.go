@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -201,6 +202,41 @@ func TestExecutor_Execute_WithRetry_Success(t *testing.T) {
 	assert.Equal(t, "retry_1: success", result.Title)
 	assert.Contains(t, result.Explanation, "mock success after 2 attempts")
 	assert.Equal(t, "expected answer", result.GetFinalAnswerContent())
+}
+
+func TestExecutor_Execute_RetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		provider := &environmentRecordingProvider{retryAfter: []time.Duration{90 * time.Second, 0, 5 * time.Second}}
+		executor := NewExecutor(provider, config.RunConfig{
+			RetryPolicy: &config.RetryPolicy{MaxRetryAttempts: 3, InitialDelaySeconds: 30},
+		}, nil)
+		log := &attemptLogRecorder{Logger: testutils.NewTestLogger(t)}
+		start := time.Now()
+		_, err := executor.Execute(t.Context(), log, config.Task{}, nil)
+		require.NoError(t, err)
+		assert.Len(t, provider.environments, 4)
+		// Only the first delay is extended. The next two remain 60s and 120s.
+		assert.Equal(t, (90+60+120)*time.Second, time.Since(start))
+		require.Len(t, log.lines, 8)
+		assert.NotContains(t, log.lines[3], "retry_after_ns")
+		assert.Contains(t, log.lines[5], "retry_after_ns=5000000000")
+		assert.NotContains(t, log.lines[7], "retry_after_ns")
+	})
+}
+
+func TestExecutor_Execute_RetryAfterWithoutRetry(t *testing.T) {
+	provider := &environmentRecordingProvider{retryAfter: []time.Duration{2 * time.Hour}}
+	executor := NewExecutor(provider, config.RunConfig{
+		RetryPolicy: &config.RetryPolicy{MaxRetryAttempts: 0},
+	}, nil)
+	log := &attemptLogRecorder{Logger: testutils.NewTestLogger(t)}
+
+	_, err := executor.Execute(t.Context(), log, config.Task{}, nil)
+
+	require.ErrorIs(t, err, errAttemptFailed)
+	assert.Len(t, provider.environments, 1)
+	require.Len(t, log.lines, 2)
+	assert.Contains(t, log.lines[1], "retry_after_ns=7200000000000")
 }
 
 func TestExecutor_Execute_WithRetry_Failure(t *testing.T) {
@@ -522,6 +558,7 @@ var errAttemptFailed = errors.New("attempt failed")
 type environmentRecordingProvider struct {
 	failures     int
 	retryable    bool
+	retryAfter   []time.Duration
 	panics       bool
 	environments []providers.ExecutionEnvironment
 }
@@ -534,6 +571,9 @@ func (p *environmentRecordingProvider) Run(_ context.Context, _ logging.Logger, 
 	p.environments = append(p.environments, environment)
 	if p.panics {
 		panic("provider panic")
+	}
+	if call := len(p.environments); call <= len(p.retryAfter) {
+		return providers.Result{}, providers.WrapErrRetryableAfter(errAttemptFailed, p.retryAfter[call-1])
 	}
 	if len(p.environments) <= p.failures {
 		if p.retryable {

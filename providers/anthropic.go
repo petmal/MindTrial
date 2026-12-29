@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	anthropic "github.com/anthropics/anthropic-sdk-go"
 	anthropicoption "github.com/anthropics/anthropic-sdk-go/option"
@@ -258,8 +260,10 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 
 		resp, err := timed(func() (*anthropic.Message, error) {
 			response, err := o.handleRequest(ctx, request, useStreaming)
-			if err != nil && o.isTransientResponse(err) {
-				return response, WrapErrRetryable(err)
+			if err != nil {
+				if retryable, delay := o.isTransientResponse(err); retryable {
+					return response, WrapErrRetryableAfter(err, delay)
+				}
 			}
 			return response, err
 		}, &result.duration)
@@ -359,8 +363,7 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 				if cfg.DisableStructuredOutput {
 					err = UnmarshalUnstructuredResponse(ctx, logger, []byte(textContent), &result)
 				} else {
-					// In structured output mode, text blocks contain the JSON response
-					// produced by output_config.format constrained decoding.
+					// Both native output and the legacy end_turn text fallback expect JSON.
 					err = json.Unmarshal([]byte(textContent), &result)
 				}
 				if err != nil {
@@ -508,25 +511,44 @@ func (o *Anthropic) handleStreamingRequest(ctx context.Context, request anthropi
 	return &message, fmt.Errorf("%w: missing message_stop", ErrStreamResponse)
 }
 
-// isTransientResponse checks whether the error represents a transient condition
-// that the retry policy should attempt again. SDK retries are disabled, so this
-// applies the status rule the SDK would otherwise use; transport errors are not retried.
+// isTransientResponse reports whether to retry and the server's minimum delay.
+// SDK retries are disabled, so we apply the SDK's status rule here.
 // See: https://platform.claude.com/docs/en/api/errors#retries
-func (o *Anthropic) isTransientResponse(err error) bool {
-	var apiErr *anthropic.Error
-	if errors.As(err, &apiErr) {
-		if apiErr.Response != nil && apiErr.Response.Header.Get("x-should-retry") == "false" {
-			return false
-		}
-		return apiErr.StatusCode >= http.StatusInternalServerError || slices.Contains([]int{
-			http.StatusRequestTimeout,
-			http.StatusConflict,
-			http.StatusTooManyRequests,
-		}, apiErr.StatusCode)
-	} else if errors.Is(err, ErrStreamResponse) {
-		return true
+func (o *Anthropic) isTransientResponse(err error) (bool, time.Duration) {
+	apiErr, ok := errors.AsType[*anthropic.Error](err)
+	if !ok {
+		return errors.Is(err, ErrStreamResponse), 0
 	}
-	return false
+	// Once a stream starts, Anthropic reports overload as an error event under HTTP 200.
+	streamOverload := apiErr.StatusCode == http.StatusOK && apiErr.Type() == anthropic.ErrorTypeOverloadedError
+	retryable := streamOverload || apiErr.StatusCode >= http.StatusInternalServerError || slices.Contains([]int{
+		http.StatusRequestTimeout,
+		http.StatusConflict,
+		http.StatusTooManyRequests,
+	}, apiErr.StatusCode)
+	if !retryable || apiErr.Response == nil {
+		return retryable, 0
+	}
+	headers := apiErr.Response.Header
+	if headers.Get("x-should-retry") == "false" {
+		return false, 0
+	}
+	return true, parseRetryAfter(headers)
+}
+
+// parseRetryAfter accepts the SDK's millisecond hint and both HTTP Retry-After formats.
+func parseRetryAfter(headers http.Header) time.Duration {
+	if ms, err := strconv.ParseFloat(headers.Get("Retry-After-Ms"), 64); err == nil && ms > 0 {
+		return time.Duration(ms * float64(time.Millisecond))
+	}
+	value := headers.Get("Retry-After")
+	if seconds, err := strconv.ParseFloat(value, 64); err == nil {
+		return time.Duration(seconds * float64(time.Second))
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		return time.Until(when)
+	}
+	return 0
 }
 
 func (o *Anthropic) createPromptMessageParts(ctx context.Context, promptText string, files []config.TaskFile, result *Result) (parts []anthropic.ContentBlockParamUnion, err error) {

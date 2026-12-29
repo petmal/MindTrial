@@ -413,7 +413,9 @@ This file defines the tool's settings and target model configurations evaluated 
 > - **max-retry-attempts**: Maximum number of retry attempts (default: 0 means no retry).
 > - **initial-delay-seconds**: Initial delay before the first retry in seconds.
 >
-> Retries use exponential backoff starting with the initial delay.
+> Each retry restarts the task. Delays use exponential backoff starting with the initial delay.
+> For Anthropic, a longer server-requested wait (`Retry-After`) applies to the next retry only.
+> With `--verbose` or `--debug`, the attempt log includes the provider's requested delay in nanoseconds (`retry_after_ns`) even when retries are disabled.
 
 > [!TIP]
 > To estimate what a trial run costs, set `pricing` at the application, provider, or run level. Rates are per million tokens:

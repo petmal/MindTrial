@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	anthropic "github.com/anthropics/anthropic-sdk-go"
 	anthropicoption "github.com/anthropics/anthropic-sdk-go/option"
@@ -435,6 +436,7 @@ func TestAnthropicRunOutput(t *testing.T) {
 		{name: "limit", stop: "max_tokens", blocks: answer, wantErr: true, discarded: true},
 		{name: "plain text", stop: "end_turn", plain: true, blocks: `{"type":"text","text":"do"},{"type":"text","text":"ne"}`},
 		{name: "legacy submit", stop: "tool_use", legacy: true, blocks: submit},
+		{name: "legacy JSON text fallback", stop: "end_turn", legacy: true, blocks: answer},
 		{name: "unfinished submission", stop: "max_tokens", legacy: true, blocks: submit, wantErr: true},
 		{name: "text before unfinished submission", stop: "max_tokens", legacy: true, blocks: answer + "," + submit, wantErr: true, discarded: true},
 		{name: "invalid submission", stop: "schema_enforcement_failed", legacy: true, blocks: submit, wantErr: true, retryable: true},
@@ -491,6 +493,7 @@ func TestAnthropicRunDoesNotRetry(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("x-should-retry", "false")
+			w.Header().Set("Retry-After", "40")
 			w.WriteHeader(529)
 			fmt.Fprint(w, busy)
 		}))
@@ -500,6 +503,7 @@ func TestAnthropicRunDoesNotRetry(t *testing.T) {
 		_, err := provider.Run(t.Context(), testutils.NewTestLogger(t), config.RunConfig{Model: "claude"}, config.Task{Prompt: "test"}, nil)
 		require.ErrorIs(t, err, ErrGenerateResponse)
 		require.NotErrorIs(t, err, ErrRetryable)
+		assert.Zero(t, RetryAfter(err))
 	})
 	// 529 is Anthropic's overloaded_error; 408 is retried by the SDK's status rule.
 	for _, status := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusServiceUnavailable, 529} {
@@ -510,5 +514,70 @@ func TestAnthropicRunDoesNotRetry(t *testing.T) {
 				assert.Nil(t, result.GetUsage().InputTokens)
 			})
 		}
+	}
+}
+
+func TestAnthropicStreamAPIError(t *testing.T) {
+	const stream = `event: message_start
+data: {"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: error
+data: {"type":"error","error":{"type":%q,"message":"test"}}
+
+`
+	for _, tt := range []struct {
+		kind      string
+		retryable bool
+	}{
+		{"overloaded_error", true},
+		{"invalid_request_error", false},
+	} {
+		t.Run(tt.kind, func(t *testing.T) {
+			result, err := runClaudeFixture(t, http.StatusOK, fmt.Sprintf(stream, tt.kind), false, config.AnthropicModelParams{Stream: true})
+			var apiErr *anthropic.Error
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, http.StatusOK, apiErr.StatusCode)
+			assert.Equal(t, tt.retryable, errors.Is(err, ErrRetryable))
+			assert.Equal(t, testutils.Ptr(int64(10)), result.GetUsage().InputTokens)
+		})
+	}
+}
+
+func TestAnthropicRunRetryAfter(t *testing.T) {
+	retryAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	for _, tt := range []struct {
+		name   string
+		header string
+		value  string
+		want   time.Duration
+	}{
+		{"seconds", "Retry-After", "40", 40 * time.Second},
+		{"milliseconds", "Retry-After-Ms", "1500", 1500 * time.Millisecond},
+		{"date", "Retry-After", retryAt.Format(http.TimeFormat), 0},
+		{"invalid", "Retry-After", "later", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(tt.header, tt.value)
+				w.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprint(w, `{"type":"error","error":{"type":"rate_limit_error","message":"busy"}}`)
+			}))
+			defer server.Close()
+			t.Setenv("ANTHROPIC_BASE_URL", server.URL)
+			provider := NewAnthropic(config.AnthropicClientConfig{APIKey: "test"}, nil)
+			cfg := config.RunConfig{Model: "claude", ModelParams: config.AnthropicModelParams{Stream: true}}
+			start := time.Now()
+			_, err := provider.Run(t.Context(), testutils.NewTestLogger(t), cfg, config.Task{Prompt: "test"}, nil)
+			require.ErrorIs(t, err, ErrRetryable)
+			var apiErr *anthropic.Error
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+			if tt.name == "date" {
+				assert.WithinRange(t, retryAt.Add(-RetryAfter(err)), start, time.Now())
+			} else {
+				assert.Equal(t, tt.want, RetryAfter(err))
+			}
+		})
 	}
 }

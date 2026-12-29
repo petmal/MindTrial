@@ -12,6 +12,7 @@ package execution
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/sethvargo/go-retry"
@@ -126,15 +127,20 @@ func (e *Executor) Execute(ctx context.Context, logger logging.Logger, task conf
 			providerCalled = true
 			return e.runProvider(attemptCtx, logger, task, environment)
 		})
+		// Preserve the provider's requested delay even when task retries are disabled.
+		var retryHint string
+		if delay := providers.RetryAfter(err); delay > 0 {
+			retryHint = fmt.Sprintf(" retry_after_ns=%d", delay.Nanoseconds())
+		}
 		// Log reported usage before a retry can replace this result. Validation happens later.
 		usage := result.GetUsage()
 		logger.Message(attemptCtx, logging.LevelDebug,
 			"execution attempt %d ended error=%t provider_called=%t elapsed_ns=%d request_ns=%d "+
-				"input=%s output=%s reasoning=%s cache_read=%s cache_write=%s input_accounting=%q output_accounting=%q",
+				"input=%s output=%s reasoning=%s cache_read=%s cache_write=%s input_accounting=%q output_accounting=%q%s",
 			attemptNumber, err != nil, providerCalled, time.Since(started).Nanoseconds(), result.GetDuration().Nanoseconds(),
 			logging.FormatLogInt64(usage.InputTokens), logging.FormatLogInt64(usage.OutputTokens),
 			logging.FormatLogInt64(usage.ReasoningTokens), logging.FormatLogInt64(usage.InputCacheReadTokens),
-			logging.FormatLogInt64(usage.InputCacheWriteTokens), usage.InputTokenAccounting, usage.OutputTokenAccounting)
+			logging.FormatLogInt64(usage.InputCacheWriteTokens), usage.InputTokenAccounting, usage.OutputTokenAccounting, retryHint)
 		return result, err
 	})
 }
@@ -150,8 +156,12 @@ func (e *Executor) execute(ctx context.Context, logger logging.Logger, attempt f
 
 	// The delay is optional, but NewExponential panics on a zero base.
 	initialDelay := max(1, e.RunConfig.RetryPolicy.InitialDelaySeconds)
-	backoff := retry.NewExponential(time.Duration(initialDelay) * time.Second)
-	backoff = retry.WithMaxRetries(uint64(e.RunConfig.RetryPolicy.MaxRetryAttempts), backoff)
+	exponential := retry.NewExponential(time.Duration(initialDelay) * time.Second)
+	var retryAfter time.Duration
+	backoff := retry.WithMaxRetries(uint64(e.RunConfig.RetryPolicy.MaxRetryAttempts), func(n uint64) (time.Duration, bool) {
+		delay, stop := exponential(n)
+		return max(delay, retryAfter), stop
+	})
 	backoff = BackoffWithCallback(func(nextRetryAttempt uint64, nextDelay time.Duration) {
 		logger.Message(ctx, logging.LevelInfo, "retrying task %d/%d in %v",
 			nextRetryAttempt, e.RunConfig.RetryPolicy.MaxRetryAttempts, nextDelay)
@@ -160,6 +170,7 @@ func (e *Executor) execute(ctx context.Context, logger logging.Logger, attempt f
 	err = retry.Do(ctx, backoff, func(ctx context.Context) error {
 		executionResult, executionError := attempt(ctx)
 		result = executionResult // capture the last attempt's result
+		retryAfter = providers.RetryAfter(executionError)
 		return executionError
 	})
 
