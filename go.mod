@@ -16,12 +16,12 @@ require (
 	github.com/invopop/jsonschema v0.14.0
 	github.com/kaptinlin/jsonrepair v0.2.17
 	github.com/oklog/ulid/v2 v2.1.2
-	github.com/openai/openai-go/v3 v3.108.0
+	github.com/openai/openai-go/v3 v3.111.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/sethvargo/go-retry v0.7.0
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/time v0.16.0
-	google.golang.org/genai v1.79.1
+	google.golang.org/genai v1.85.0
 	gopkg.in/validator.v2 v2.0.1
 	gopkg.in/yaml.v3 v3.0.1
 )
@@ -110,7 +110,7 @@ require (
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
-	github.com/cohesion-org/deepseek-go v1.4.0
+	github.com/cohesion-org/deepseek-go v1.5.0
 	github.com/go-playground/validator/v10 v10.30.6
 	github.com/rs/zerolog v1.35.1
 	github.com/sergi/go-diff v1.4.5

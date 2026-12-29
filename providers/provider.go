@@ -61,6 +61,9 @@ var (
 	ErrRetryable = errors.New("retryable error")
 	// ErrStreamResponse is returned when a streaming response cannot be properly assembled.
 	ErrStreamResponse = errors.New("failed to assemble streaming response")
+	// ErrUnusableStructuredOutput is returned when a structured output response must be
+	// discarded because the model did not finish it normally.
+	ErrUnusableStructuredOutput = errors.New("structured output is not usable with this stop reason")
 	// ErrAPIRequest is returned when a provider API rejects or fails a request.
 	ErrAPIRequest = errors.New("provider API request failed")
 	// ErrMaxTurnsExceeded is returned when the conversation loop exceeds the configured

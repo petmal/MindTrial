@@ -148,7 +148,9 @@ func (e *Executor) execute(ctx context.Context, logger logging.Logger, attempt f
 		return attempt(ctx)
 	}
 
-	backoff := retry.NewExponential(time.Duration(e.RunConfig.RetryPolicy.InitialDelaySeconds) * time.Second)
+	// The delay is optional, but NewExponential panics on a zero base.
+	initialDelay := max(1, e.RunConfig.RetryPolicy.InitialDelaySeconds)
+	backoff := retry.NewExponential(time.Duration(initialDelay) * time.Second)
 	backoff = retry.WithMaxRetries(uint64(e.RunConfig.RetryPolicy.MaxRetryAttempts), backoff)
 	backoff = BackoffWithCallback(func(nextRetryAttempt uint64, nextDelay time.Duration) {
 		logger.Message(ctx, logging.LevelInfo, "retrying task %d/%d in %v",

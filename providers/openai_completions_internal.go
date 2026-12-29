@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -477,6 +478,15 @@ func (o *openAICompletionsProvider) run(ctx context.Context, logger logging.Logg
 		}, &result.duration)
 		result.recordToolUsage(executor.GetUsageStats())
 		result.recordToolCalls(executor.GetCallSummaries())
+		streaming := request.StreamOptions.IncludeUsage.Value
+		if resp != nil && (streaming || err == nil) {
+			missing := o.recordUsage(handler, resp.Usage, streaming, &result.usage)
+			// Attempt totals alone cannot show which turns had incomplete usage.
+			interrupted := err != nil || len(resp.Choices) == 0
+			if streaming && (interrupted || len(missing) > 0) {
+				logger.Message(ctx, logging.LevelDebug, "stream usage turn=%d interrupted=%t missing=%q", turn, interrupted, strings.Join(missing, ","))
+			}
+		}
 		if err != nil {
 			return result, WrapErrGenerateResponse(err)
 		} else if resp == nil {
@@ -487,10 +497,11 @@ func (o *openAICompletionsProvider) run(ctx context.Context, logger logging.Logg
 			logReasoningSummaries(ctx, logger, turn, extractor.ReasoningSummaries(ctx, logger, *resp))
 		}
 
-		cacheWriteTokens, cacheReadTokens := handler.InputCacheTokens(resp.Usage)
-		recordUsage(o.InputTokenAccounting, o.OutputTokenAccounting, &resp.Usage.PromptTokens, &resp.Usage.CompletionTokens, handler.ReasoningTokens(resp.Usage), cacheWriteTokens, cacheReadTokens, &result.usage)
-
 		if len(resp.Choices) == 0 {
+			if streaming {
+				// A stream that ends without any choice is treated as interrupted.
+				return result, WrapErrRetryable(ErrNoResponseCandidates)
+			}
 			return result, ErrNoResponseCandidates
 		}
 		for _, candidate := range resp.Choices {
@@ -649,6 +660,28 @@ func (o *openAICompletionsProvider) newCompletionHandler(args any) CompletionHan
 	return &defaultCompletionHandler{}
 }
 
+// recordUsage records one turn and identifies missing streamed totals and cache reads.
+func (o *openAICompletionsProvider) recordUsage(handler CompletionHandler, usage openai.CompletionUsage, streaming bool, out *Usage) (missing []string) {
+	input, output := &usage.PromptTokens, &usage.CompletionTokens
+	cacheWrite, cacheRead := handler.InputCacheTokens(usage)
+	reasoning := handler.ReasoningTokens(usage)
+	if streaming {
+		if !usage.JSON.PromptTokens.Valid() {
+			input = nil
+			missing = append(missing, "input")
+		}
+		if !usage.JSON.CompletionTokens.Valid() {
+			output = nil
+			missing = append(missing, "output")
+		}
+		if cacheRead == nil {
+			missing = append(missing, "cache_read")
+		}
+	}
+	recordUsage(o.InputTokenAccounting, o.OutputTokenAccounting, input, output, reasoning, cacheWrite, cacheRead, out)
+	return missing
+}
+
 // handleRequest dispatches the request to the appropriate handler based on streaming mode.
 func (o *openAICompletionsProvider) handleRequest(ctx context.Context, logger logging.Logger, request openai.ChatCompletionNewParams, acc CompletionAccumulator) (*openai.ChatCompletion, error) {
 	if request.StreamOptions.IncludeUsage.Value {
@@ -662,16 +695,47 @@ func (o *openAICompletionsProvider) handleRequest(ctx context.Context, logger lo
 func (o *openAICompletionsProvider) handleStreamingRequest(ctx context.Context, logger logging.Logger, request openai.ChatCompletionNewParams, acc CompletionAccumulator) (resp *openai.ChatCompletion, err error) {
 	stream := o.client.Chat.Completions.NewStreaming(ctx, request)
 	defer stream.Close()
+	if err = stream.Err(); err != nil {
+		return nil, err // the request failed before the stream started
+	}
 
+	// The SDK sums snapshots and drops field presence and provider extensions.
+	// Retain the last reported usage, including a chunk with no choices.
+	var usage openai.CompletionUsage
+	// The SDK clears a finish reason when a later chunk repeats the choice without one.
+	finishReasons := map[int64]string{}
 	for stream.Next() {
-		if !acc.AddChunk(ctx, logger, stream.Current()) {
-			return nil, ErrStreamResponse
+		chunk := stream.Current()
+		accepted := acc.AddChunk(ctx, logger, chunk)
+		// A rejected delta can still report usage for the current completion.
+		if chunk.JSON.Usage.Valid() && (accepted || (chunk.ID != "" && chunk.ID == acc.Result().ID)) {
+			usage = chunk.Usage
+		}
+		if !accepted {
+			return &openai.ChatCompletion{Usage: usage}, ErrStreamResponse
+		}
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != "" {
+				finishReasons[choice.Index] = choice.FinishReason
+			}
 		}
 	}
+
+	resp = acc.Result()
+	resp.Usage = usage
 	if err = stream.Err(); err != nil {
-		return nil, err
+		return resp, err
 	}
-	return acc.Result(), nil
+	for i := range resp.Choices {
+		choice := &resp.Choices[i]
+		if choice.FinishReason == "" {
+			choice.FinishReason = finishReasons[int64(i)]
+		}
+		if choice.FinishReason == "" {
+			return resp, fmt.Errorf("%w: missing finish_reason for choice %d", ErrStreamResponse, i)
+		}
+	}
+	return resp, nil
 }
 
 func (o *openAICompletionsProvider) Close(ctx context.Context) error {

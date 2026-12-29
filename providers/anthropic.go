@@ -31,7 +31,10 @@ const anthropicPDFDocumentMimeType = "application/pdf"
 
 // NewAnthropic creates a new Anthropic provider instance with the given configuration.
 func NewAnthropic(cfg config.AnthropicClientConfig, availableTools []config.ToolConfig) *Anthropic {
-	opts := []anthropicoption.RequestOption{anthropicoption.WithAPIKey(cfg.APIKey)}
+	opts := []anthropicoption.RequestOption{
+		anthropicoption.WithAPIKey(cfg.APIKey),
+		anthropicoption.WithMaxRetries(0), // MindTrial owns the retry policy.
+	}
 	if cfg.RequestTimeout != nil {
 		opts = append(opts, anthropicoption.WithRequestTimeout(*cfg.RequestTimeout))
 	}
@@ -111,6 +114,7 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 	}
 	var useStreaming bool
 	var useLegacyStructuredOutput bool
+	var useNativeStructuredOutput bool
 	var promptCacheTTL *string
 	if cfg.ModelParams != nil {
 		if modelParams, ok := cfg.ModelParams.(config.AnthropicModelParams); ok {
@@ -228,6 +232,7 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 			request.OutputConfig.Format = anthropic.JSONOutputFormatParam{
 				Schema: responseSchema,
 			}
+			useNativeStructuredOutput = true
 		}
 	}
 
@@ -261,25 +266,40 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 		result.recordToolUsage(executor.GetUsageStats())
 		result.recordToolCalls(executor.GetCallSummaries())
 		if err != nil {
+			if useStreaming && resp != nil {
+				if usage := o.interruptedStreamUsage(resp); usage != nil {
+					o.recordUsage(usage, true, &result.usage)
+					logger.Message(ctx, logging.LevelDebug, "stream usage turn=%d interrupted=true stop_reason=%q", turn, resp.StopReason)
+				}
+				// A disconnect after a refusal or output limit must not restart the task.
+				if resp.StopReason == anthropic.StopReasonRefusal || resp.StopReason == anthropic.StopReasonMaxTokens {
+					return result, o.noActionableContent(resp)
+				}
+			}
 			return result, WrapErrGenerateResponse(err)
 		} else if resp == nil {
 			return result, nil // return current result state
 		}
 
-		logReasoningSummaries(ctx, logger, turn, o.thinkingSummaries(resp))
-
-		// Thinking tokens are a subset of OutputTokens; presence distinguishes an
-		// unreported counter from a reported zero.
-		var thinkingTokens *int64
-		if resp.Usage.OutputTokensDetails.JSON.ThinkingTokens.Valid() {
-			thinkingTokens = &resp.Usage.OutputTokensDetails.ThinkingTokens
-		}
-		recordUsage(InputTokenAccountingCacheTokensSeparate, OutputTokenAccountingReasoningTokensIncluded, &resp.Usage.InputTokens, &resp.Usage.OutputTokens, thinkingTokens, &resp.Usage.CacheCreationInputTokens, &resp.Usage.CacheReadInputTokens, &result.usage)
+		o.recordUsage(&resp.Usage, false, &result.usage)
 		isTerminal := o.isTerminalStopReason(resp.StopReason)
 		logFinishReason(ctx, logger, string(resp.StopReason), isTerminal)
 
-		// Append assistant message to conversation history before processing content blocks.
-		request.Messages = append(request.Messages, sanitizeAssistantMessage(resp.ToParam()))
+		if resp.StopReason == anthropic.StopReasonRefusal {
+			return result, o.noActionableContent(resp)
+		}
+		logReasoningSummaries(ctx, logger, turn, o.thinkingSummaries(resp))
+		if resp.StopReason == "schema_enforcement_failed" {
+			// Discard the response and retry a limited number of times.
+			// https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#structured-outputs-have-a-new-stop-reason-for-rare-schema-mismatches
+			return result, WrapErrRetryable(o.structuredOutputFailure(resp))
+		}
+		if !cfg.DisableStructuredOutput && isTerminal && resp.StopReason != anthropic.StopReasonEndTurn {
+			return result, o.structuredOutputFailure(resp)
+		}
+		if !isTerminal {
+			request.Messages = append(request.Messages, sanitizeAssistantMessage(resp.ToParam()))
+		}
 
 		// Collect tool results from this turn. When user tools are invoked, all tool results
 		// are gathered and sent together in a single user message to maintain valid
@@ -291,6 +311,11 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 			switch block := block.AsAny().(type) {
 			case anthropic.TextBlock:
 				if isTerminal {
+					if useNativeStructuredOutput {
+						// Earlier text blocks can contain unfinished JSON.
+						// https://platform.claude.com/docs/en/claude_api_primer#json-output
+						terminalTextBuilder.Reset()
+					}
 					terminalTextBuilder.WriteString(block.Text)
 				} else {
 					// For non-terminal turns, text blocks are preambles before additional
@@ -299,6 +324,9 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 				}
 
 			case anthropic.ToolUseBlock:
+				if resp.StopReason != anthropic.StopReasonToolUse {
+					continue
+				}
 				// Intercept the response tool in legacy structured output mode.
 				if useLegacyStructuredOutput && block.Name == submitResponseToolName {
 					if err := json.Unmarshal([]byte(block.Input), &result); err != nil {
@@ -306,22 +334,20 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 					}
 					return result, nil
 				}
-				if !isTerminal {
-					data, err := taskFilesToDataMap(ctx, task.Files)
-					if err != nil {
-						return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
-					}
-					toolResult, err := executor.ExecuteTool(ctx, logger, block.Name, json.RawMessage(block.Input), data, &tools.ToolCallContext{CallID: block.ID, ConversationTurn: turn})
-					if runtimeErr := taskRuntimeToolError(err); runtimeErr != nil {
-						return result, runtimeErr
-					}
-					isError := err != nil
-					content := string(toolResult)
-					if isError {
-						content = formatToolExecutionError(err)
-					}
-					toolResults = append(toolResults, anthropic.NewToolResultBlock(block.ID, content, isError))
+				data, err := taskFilesToDataMap(ctx, task.Files)
+				if err != nil {
+					return result, fmt.Errorf("%w: %w", ErrToolSetup, err)
 				}
+				toolResult, err := executor.ExecuteTool(ctx, logger, block.Name, json.RawMessage(block.Input), data, &tools.ToolCallContext{CallID: block.ID, ConversationTurn: turn})
+				if runtimeErr := taskRuntimeToolError(err); runtimeErr != nil {
+					return result, runtimeErr
+				}
+				isError := err != nil
+				content := string(toolResult)
+				if isError {
+					content = formatToolExecutionError(err)
+				}
+				toolResults = append(toolResults, anthropic.NewToolResultBlock(block.ID, content, isError))
 
 			default:
 				logger.Message(ctx, logging.LevelTrace, "unhandled content block type: %T", block)
@@ -343,14 +369,7 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 				return result, nil
 			}
 
-			// No actionable content was found: no parseable text block and no tool calls.
-			// Return an error only when the model has clearly terminated. Otherwise,
-			// continue the conversation loop and ask for forgiveness.
-			var stopDetails any
-			if resp.JSON.StopDetails.Valid() {
-				stopDetails = resp.StopDetails
-			}
-			return result, NewErrNoActionableContent([]byte(resp.StopReason), stopDetails)
+			return result, o.noActionableContent(resp)
 		}
 
 		// If tool results were collected, send them in a single user message.
@@ -358,6 +377,63 @@ func (o *Anthropic) Run(ctx context.Context, logger logging.Logger, cfg config.R
 			request.Messages = append(request.Messages, anthropic.NewUserMessage(toolResults...))
 		}
 	} // move to the next conversation turn
+}
+
+// noActionableContent returns the error for a terminal response without usable content.
+func (o *Anthropic) noActionableContent(resp *anthropic.Message) error {
+	var stopDetails any
+	// A stream delivers stop details in message_delta, which leaves JSON.StopDetails unset.
+	if resp.StopDetails.RawJSON() != "" {
+		stopDetails = resp.StopDetails
+	}
+	return NewErrNoActionableContent([]byte(resp.StopReason), stopDetails)
+}
+
+// structuredOutputFailure returns the error for a structured output response that must
+// be discarded. Its text is reported as a response parsing failure so it is preserved.
+func (o *Anthropic) structuredOutputFailure(resp *anthropic.Message) error {
+	var texts []string
+	for _, block := range resp.Content {
+		if text, ok := block.AsAny().(anthropic.TextBlock); ok && text.Text != "" {
+			texts = append(texts, text.Text)
+		}
+	}
+	if len(texts) > 0 {
+		return NewErrUnmarshalResponse(ErrUnusableStructuredOutput, []byte(strings.Join(texts, "\n")), []byte(resp.StopReason))
+	}
+	return o.noActionableContent(resp)
+}
+
+// interruptedStreamUsage returns the usage counters reported before a stream was interrupted.
+// Accumulate merges deltas into Message.RawJSON(), but Usage.JSON can still
+// reflect message_start. Decode the merged counters to preserve explicit zeros.
+func (o *Anthropic) interruptedStreamUsage(resp *anthropic.Message) *anthropic.Usage {
+	var partial struct {
+		Usage *anthropic.Usage `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(resp.RawJSON()), &partial); err != nil {
+		return nil
+	}
+	return partial.Usage
+}
+
+// recordUsage records the token usage of a single turn. On an interrupted stream,
+// counters that were not reported are recorded as unknown rather than zero.
+func (o *Anthropic) recordUsage(usage *anthropic.Usage, interrupted bool, out *Usage) {
+	count := func(value int64, present bool) *int64 {
+		if interrupted && !present {
+			return nil
+		}
+		return &value
+	}
+	var thinking *int64
+	if usage.OutputTokensDetails.JSON.ThinkingTokens.Valid() {
+		thinking = &usage.OutputTokensDetails.ThinkingTokens
+	}
+	recordUsage(InputTokenAccountingCacheTokensSeparate, OutputTokenAccountingReasoningTokensIncluded,
+		count(usage.InputTokens, usage.JSON.InputTokens.Valid()), count(usage.OutputTokens, usage.JSON.OutputTokens.Valid()), thinking,
+		count(usage.CacheCreationInputTokens, usage.JSON.CacheCreationInputTokens.Valid()),
+		count(usage.CacheReadInputTokens, usage.JSON.CacheReadInputTokens.Valid()), out)
 }
 
 // thinkingSummaries returns the text of the thinking blocks in the response.
@@ -413,27 +489,39 @@ func (o *Anthropic) handleStreamingRequest(ctx context.Context, request anthropi
 	stream := o.client.Messages.NewStreaming(ctx, request)
 	defer stream.Close()
 
-	message := anthropic.Message{}
+	var message anthropic.Message
 	for stream.Next() {
-		if err := message.Accumulate(stream.Current()); err != nil {
-			return nil, ErrStreamResponse
+		event := stream.Current()
+		if err := message.Accumulate(event); err != nil {
+			return &message, fmt.Errorf("%w: %w", ErrStreamResponse, err)
+		}
+		if event.Type == "message_stop" {
+			if message.StopReason == "" {
+				return &message, fmt.Errorf("%w: missing stop_reason", ErrStreamResponse)
+			}
+			return &message, nil
 		}
 	}
 	if err := stream.Err(); err != nil {
-		return nil, err
+		return &message, err
 	}
-	return &message, nil
+	return &message, fmt.Errorf("%w: missing message_stop", ErrStreamResponse)
 }
 
 // isTransientResponse checks whether the error represents a transient condition
-// that the retry policy should attempt again.
+// that the retry policy should attempt again. SDK retries are disabled, so this
+// applies the status rule the SDK would otherwise use; transport errors are not retried.
+// See: https://platform.claude.com/docs/en/api/errors#retries
 func (o *Anthropic) isTransientResponse(err error) bool {
 	var apiErr *anthropic.Error
 	if errors.As(err, &apiErr) {
-		return slices.Contains([]int{
+		if apiErr.Response != nil && apiErr.Response.Header.Get("x-should-retry") == "false" {
+			return false
+		}
+		return apiErr.StatusCode >= http.StatusInternalServerError || slices.Contains([]int{
+			http.StatusRequestTimeout,
+			http.StatusConflict,
 			http.StatusTooManyRequests,
-			http.StatusInternalServerError,
-			http.StatusServiceUnavailable,
 		}, apiErr.StatusCode)
 	} else if errors.Is(err, ErrStreamResponse) {
 		return true

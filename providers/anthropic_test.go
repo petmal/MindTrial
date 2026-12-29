@@ -9,6 +9,8 @@ package providers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -405,4 +407,108 @@ func TestAnthropic_ConfigurePromptCaching(t *testing.T) {
 		assert.NotZero(t, req.CacheControl)
 		assert.Zero(t, req.CacheControl.TTL)
 	})
+}
+
+func TestAnthropicRunOutput(t *testing.T) {
+	const (
+		answer     = `{"type":"text","text":"{\"final_answer\":\"done\"}"}`
+		unfinished = `{"type":"text","text":"{"}`
+		submit     = `{"type":"tool_use","id":"c","name":"submit_response","input":{"final_answer":"done"}}`
+	)
+	for _, tt := range []struct {
+		name      string
+		stop      string
+		blocks    string
+		plain     bool
+		legacy    bool
+		wantErr   bool
+		discarded bool // the response text is reported as a parsing failure
+		retryable bool
+	}{
+		{name: "last text", stop: "end_turn", blocks: unfinished + "," + answer + `,{"type":"thinking","thinking":"summary"}`},
+		{name: "invalid last text", stop: "end_turn", blocks: answer + "," + unfinished, wantErr: true},
+		{name: "empty last text", stop: "end_turn", blocks: answer + `,{"type":"text","text":""}`, wantErr: true},
+		{name: "schema mismatch", stop: "schema_enforcement_failed", blocks: answer, wantErr: true, discarded: true, retryable: true},
+		{name: "refusal", stop: "refusal", blocks: answer, wantErr: true},
+		{name: "plain refusal", stop: "refusal", plain: true, blocks: answer, wantErr: true},
+		{name: "legacy refusal", stop: "refusal", legacy: true, blocks: answer, wantErr: true},
+		{name: "limit", stop: "max_tokens", blocks: answer, wantErr: true, discarded: true},
+		{name: "plain text", stop: "end_turn", plain: true, blocks: `{"type":"text","text":"do"},{"type":"text","text":"ne"}`},
+		{name: "legacy submit", stop: "tool_use", legacy: true, blocks: submit},
+		{name: "unfinished submission", stop: "max_tokens", legacy: true, blocks: submit, wantErr: true},
+		{name: "text before unfinished submission", stop: "max_tokens", legacy: true, blocks: answer + "," + submit, wantErr: true, discarded: true},
+		{name: "invalid submission", stop: "schema_enforcement_failed", legacy: true, blocks: submit, wantErr: true, retryable: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"type":"message","role":"assistant","stop_reason":%q,"content":[%s],"usage":{"input_tokens":10,"output_tokens":4}}`, tt.stop, tt.blocks)
+			params := config.AnthropicModelParams{LegacyStructuredOutput: tt.legacy}
+			result, err := runClaudeFixture(t, http.StatusOK, body, tt.plain, params)
+			assert.Equal(t, testutils.Ptr(int64(4)), result.GetUsage().OutputTokens)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Equal(t, tt.retryable, errors.Is(err, ErrRetryable))
+				assert.Nil(t, result.GetFinalAnswerContent())
+				var parsing *ErrUnmarshalResponse
+				var failure *ErrNoActionableContent
+				switch {
+				case tt.discarded:
+					require.ErrorAs(t, err, &parsing)
+					require.ErrorIs(t, parsing.Cause, ErrUnusableStructuredOutput)
+					assert.Equal(t, tt.stop, string(parsing.StopReason))
+					assert.JSONEq(t, `{"final_answer":"done"}`, string(parsing.RawMessage))
+				case tt.stop != "end_turn":
+					require.ErrorAs(t, err, &failure)
+					assert.Equal(t, tt.stop, string(failure.StopReason))
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "done", result.GetFinalAnswerContent())
+		})
+	}
+}
+
+func runClaudeFixture(t *testing.T, status int, body string, plain bool, params config.AnthropicModelParams) (Result, error) {
+	t.Helper()
+	contentType := "application/json"
+	if params.Stream && status == http.StatusOK {
+		contentType = "text/event-stream"
+	}
+	t.Setenv("ANTHROPIC_BASE_URL", singleProviderResponse(t, status, contentType, body))
+	provider := NewAnthropic(config.AnthropicClientConfig{APIKey: "test"}, nil)
+	params.MaxTokens = testutils.Ptr(int64(128))
+	cfg := config.RunConfig{
+		Model:                   "claude",
+		DisableStructuredOutput: plain,
+		ModelParams:             params,
+	}
+	return provider.Run(t.Context(), testutils.NewTestLogger(t), cfg, config.Task{Prompt: "test"}, nil)
+}
+
+func TestAnthropicRunDoesNotRetry(t *testing.T) {
+	const busy = `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`
+	t.Run("server forbids retry", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("x-should-retry", "false")
+			w.WriteHeader(529)
+			fmt.Fprint(w, busy)
+		}))
+		defer server.Close()
+		t.Setenv("ANTHROPIC_BASE_URL", server.URL)
+		provider := NewAnthropic(config.AnthropicClientConfig{APIKey: "test"}, nil)
+		_, err := provider.Run(t.Context(), testutils.NewTestLogger(t), config.RunConfig{Model: "claude"}, config.Task{Prompt: "test"}, nil)
+		require.ErrorIs(t, err, ErrGenerateResponse)
+		require.NotErrorIs(t, err, ErrRetryable)
+	})
+	// 529 is Anthropic's overloaded_error; 408 is retried by the SDK's status rule.
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusServiceUnavailable, 529} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/stream=%t", status, stream), func(t *testing.T) {
+				result, err := runClaudeFixture(t, status, busy, false, config.AnthropicModelParams{Stream: stream})
+				require.ErrorIs(t, err, ErrRetryable)
+				assert.Nil(t, result.GetUsage().InputTokens)
+			})
+		}
+	}
 }

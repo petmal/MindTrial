@@ -485,13 +485,12 @@ func TestExecutor_Execute_PreservesMetadataOnSuccess(t *testing.T) {
 		assert.Contains(t, log.lines[1], "execution attempt 1 ended error=false provider_called=true")
 	})
 
-	t.Run("with retry", func(t *testing.T) {
+	t.Run("with retry and omitted initial delay", func(t *testing.T) {
 		runConfig := config.RunConfig{
 			Name:  "mock",
 			Model: "test-model",
 			RetryPolicy: &config.RetryPolicy{
-				MaxRetryAttempts:    2,
-				InitialDelaySeconds: 1,
+				MaxRetryAttempts: 2,
 			},
 		}
 		executor := NewExecutor(provider, runConfig, nil)

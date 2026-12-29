@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -277,4 +278,18 @@ func TestDeepseekApplyModelParameters(t *testing.T) {
 		})
 		assert.Equal(t, 65536, req.MaxTokens)
 	})
+}
+
+func TestDeepseekRunGenerationFailure(t *testing.T) {
+	url := singleProviderResponse(t, http.StatusOK, "application/json", `{"error":{"message":"generation failed"}}`)
+	client, err := deepseek.NewClientWithOptions("test", deepseek.WithBaseURL(url))
+	require.NoError(t, err)
+	provider := &Deepseek{client: client}
+	result, err := provider.Run(t.Context(), testutils.NewTestLogger(t), config.RunConfig{Model: "deepseek-flash"}, config.Task{Prompt: "test"}, nil)
+	var apiErr *deepseek.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusOK, apiErr.StatusCode)
+	assert.Equal(t, "generation failed", apiErr.Message)
+	require.NotErrorIs(t, err, ErrRetryable)
+	assert.Nil(t, result.GetUsage().InputTokens)
 }
